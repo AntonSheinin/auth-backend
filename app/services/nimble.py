@@ -8,7 +8,7 @@ import json
 import logging
 import secrets
 from http.client import HTTPException
-from urllib.parse import parse_qs, unquote, urlencode, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from pydantic import BaseModel, Field
@@ -88,7 +88,9 @@ def _request(settings: Settings, path: str, data: bytes | None = None) -> object
         if settings.nimble_management_token:
             salt = str(secrets.randbelow(1_000_001))
             digest = hashlib.md5(f"{salt}/{settings.nimble_management_token}".encode(), usedforsecurity=False)
-            endpoint += "?" + urlencode({"salt": salt, "hash": base64.b64encode(digest.digest())})
+            signature = base64.b64encode(digest.digest()).decode("ascii")
+            # Nimble expects the Base64 hash verbatim, including its padding.
+            endpoint += f"?salt={salt}&hash={signature}"
         request = Request(endpoint, data=data, headers={"Content-Type": "application/json"})
         with build_opener(ProxyHandler({}), RejectRedirects()).open(request, timeout=3) as response:
             logger.debug("nimble.management_response path=%s status=%s", path, response.status)

@@ -17,7 +17,7 @@ from app.db import get_db
 from app.main import app
 from app.models.session import ActiveSession
 from app.routes import get_settings_dependency
-from app.services.nimble import NimbleUnavailable
+from app.services.nimble import NimbleUnavailable, _request
 
 
 @unittest.skipUnless(os.getenv("AUTH_NIMBLE_TEST_DATABASE"), "Requires a disposable PostgreSQL database")
@@ -251,3 +251,16 @@ class PlaybackSettingsTests(unittest.TestCase):
                  flussonic_callback_ip="127.0.0.1").require_playback_settings()
         with self.assertRaises(ValidationError):
             Settings(nimble_callback_ip="127.0.0.0/24")
+
+    def test_nimble_management_sends_the_raw_base64_signature(self):
+        settings = Settings(nimble_management_url="http://nimble.example:8082",
+                            nimble_management_token="test-management-token")
+        with patch("app.services.nimble.secrets.randbelow", return_value=13), \
+                patch("app.services.nimble.build_opener") as build_opener:
+            open_request = build_opener.return_value.open
+            open_request.return_value.__enter__.return_value.read.return_value = "[]"
+            self.assertEqual(_request(settings, "/manage/sessions"), [])
+            self.assertEqual(
+                open_request.call_args.args[0].full_url,
+                "http://nimble.example:8082/manage/sessions?salt=13&hash=/ScywvYf3FEaJWaL+3/Szg==",
+            )

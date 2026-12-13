@@ -12,6 +12,7 @@
 - Preserved Flussonic-only channel switching when a viewer returns to a channel with a reused server session ID.
 - Prevented Flussonic rechecks for a previous channel and stale Nimble cleanup responses from replacing or removing newer sessions.
 - Kept live Nimble sessions counted after token deletion and when Nimble cannot confirm a disconnect.
+- Fixed Nimble management authentication for session lookup and disconnect requests.
 
 ### Changed
 
