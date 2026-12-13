@@ -24,8 +24,8 @@ class NimbleCallback(BaseModel):
     session_id: int | str
     session_type: str
 
-    def playback(self, include_app: bool) -> tuple[str, str, str, str | None]:
-        """Read a live HLS callback using the configured channel naming convention."""
+    def playback(self) -> tuple[str, str, str]:
+        """Extract the channel, token, and session ID from a live HLS callback."""
         ipaddress.ip_address(self.ip)
         if self.session_type.lower() != "hls":
             raise ValueError("Unsupported playback protocol")
@@ -42,21 +42,13 @@ class NimbleCallback(BaseModel):
             raise ValueError("Unsupported playback URL")
 
         query = parse_qs(url.query, keep_blank_values=True, max_num_fields=32)
-        token = single_query_value(query, "token")
-        attempt = single_query_value(query, "playback_attempt")
-        stream = f"{app}/{channel}" if include_app else channel
-        if token is None or len(stream) > 255:
+        tokens = query.get("token", [])
+        if len(tokens) != 1 or len(channel) > 255:
             raise ValueError("Missing token or invalid channel")
-        return stream, token, native_id(self.session_id), attempt
-
-
-def single_query_value(query: dict[str, list[str]], name: str) -> str | None:
-    values = query.get(name)
-    if values is None:
-        return None
-    if len(values) != 1 or not values[0].strip() or len(values[0]) > 255 or "\x00" in values[0]:
-        raise ValueError("Invalid query field")
-    return values[0].strip()
+        token = tokens[0].strip()
+        if not token or len(token) > 255 or "\x00" in token:
+            raise ValueError("Invalid token")
+        return channel, token, native_id(self.session_id)
 
 
 def native_id(value: object) -> str:
@@ -69,13 +61,11 @@ def native_id(value: object) -> str:
     return str(int(value))
 
 
-def trusted_callback(networks: str, peer: str | None) -> bool:
+def trusted_callback(expected_ip: str, peer: str | None) -> bool:
     if not peer:
         return False
     try:
-        address = ipaddress.ip_address(peer)
-        allowed_networks = [ipaddress.ip_network(item.strip()) for item in networks.split(",") if item.strip()]
-        return any(address in network for network in allowed_networks)
+        return str(ipaddress.ip_address(peer)) == expected_ip
     except ValueError:
         return False
 

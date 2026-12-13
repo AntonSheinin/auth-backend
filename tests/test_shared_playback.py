@@ -1,8 +1,6 @@
 """Run against a disposable PostgreSQL database migrated to Alembic head."""
 
 import asyncio
-import hmac
-import json
 import os
 import unittest
 from datetime import datetime, timedelta
@@ -10,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 from httpx import ASGITransport, AsyncClient
+from pydantic import ValidationError
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -28,11 +27,9 @@ class SharedPlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.token = f"token-{self.user}"
         self.settings = Settings(
             nimble_management_url="http://nimble.example:8082",
-            nimble_callback_networks="127.0.0.1/32",
-            flussonic_callback_networks="127.0.0.1/32",
-            playback_attempt_secret="test-only-secret",
+            nimble_callback_ip="127.0.0.1",
+            flussonic_callback_ip="127.0.0.1",
         )
-        self.attempts = {}
         dsn = os.environ["AUTH_NIMBLE_TEST_DATABASE"].replace("postgresql://", "postgresql+asyncpg://", 1)
         self.engine = create_async_engine(dsn)
         self.session_factory = async_sessionmaker(self.engine, expire_on_commit=False, autoflush=False)
@@ -58,28 +55,17 @@ class SharedPlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 201, response.text)
         return response.json()["id"]
 
-    def attempt(self, provider, stream, native_session, token, sequence=None):
-        if sequence is None:
-            key = (provider, stream, native_session, token)
-            sequence = self.attempts.setdefault(key, len(self.attempts) + 1)
-        payload = json.dumps([sequence, token, stream], separators=(",", ":")).encode()
-        signature = hmac.digest(self.settings.playback_attempt_secret.encode(), payload, "sha256").hex()
-        return f"{sequence}.{signature}"
-
-    async def flussonic(self, stream, native_session, request_type="new_session", ip="192.0.2.1", token=None,
-                        sequence=None):
+    async def flussonic(self, stream, native_session, request_type="new_session", ip="192.0.2.1", token=None):
         token = token or self.token
-        attempt = self.attempt("flussonic", stream, native_session, token, sequence)
         return await self.client.get("/auth", params={
             "name": stream, "ip": ip, "token": token, "proto": "hls",
-            "session_id": native_session, "request_type": request_type, "qs": f"playback_attempt={attempt}",
+            "session_id": native_session, "request_type": request_type,
         })
 
-    async def nimble(self, stream, native_session, ip="192.0.2.1", token=None, sequence=None):
+    async def nimble(self, stream, native_session, ip="192.0.2.1", token=None):
         token = token or self.token
-        attempt = self.attempt("nimble", stream, native_session, token, sequence)
         response = await self.client.post("/auth/nimble", json={
-            "url": f"/live/{stream}/playlist.m3u8?token={token}&playback_attempt={attempt}",
+            "url": f"/live/{stream}/playlist.m3u8?token={token}",
             "ip": ip, "session_id": native_session, "session_type": "HLS",
         })
         self.assertEqual(response.status_code, 200, response.text)
@@ -104,8 +90,7 @@ class SharedPlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first.headers["x-max-sessions"], "1")
         self.assertEqual(await self.nimble("sports", 101), 200)
         self.assertEqual((await self.flussonic("news", "first", "update_session")).status_code, 403)
-        self.assertEqual((await self.flussonic("news", "second")).status_code, 200)
-        self.assertEqual(await self.nimble("sports", 101), 403)
+        self.assertEqual((await self.flussonic("news", "first")).status_code, 200)
         self.assertEqual(await self.nimble("sports", 102), 200)
         self.assertEqual([row["provider"] for row in await self.sessions()], ["nimble"])
 
@@ -175,7 +160,6 @@ class SharedPlaybackTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.json(), {"return_code": 403})
 
     async def test_legacy_flussonic_can_switch_back_without_session_fields(self):
-        self.settings = Settings(nimble_management_url=None, playback_attempt_secret="")
         for stream in ("news", "sports", "news"):
             response = await self.client.get("/auth", params={
                 "name": stream, "ip": "192.0.2.1", "token": self.token,
@@ -184,7 +168,6 @@ class SharedPlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row["stream_name"] for row in await self.sessions()], ["news"])
 
     async def test_flussonic_only_can_switch_back_with_reused_native_id(self):
-        self.settings = Settings(nimble_management_url=None, playback_attempt_secret="")
         for stream in ("news", "sports", "news"):
             self.assertEqual((await self.flussonic(stream, f"stable-{stream}")).status_code, 200)
 
@@ -197,33 +180,6 @@ class SharedPlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(after, before + 1)
         self.assertEqual(await self.nimble("sports", 702), 200)
         self.assertEqual([row["stream_name"] for row in await self.sessions()], ["sports"])
-
-    async def test_new_attempt_can_reuse_native_id_on_return(self):
-        self.assertEqual((await self.flussonic("news", "reused", sequence=1)).status_code, 200)
-        self.assertEqual(await self.nimble("sports", 801, sequence=2), 200)
-        self.assertEqual((await self.flussonic("news", "reused", sequence=1)).status_code, 403)
-        self.assertEqual((await self.flussonic("news", "reused", sequence=3)).status_code, 200)
-
-    async def test_older_start_cannot_replace_newer_selection_even_if_unseen(self):
-        self.assertEqual(await self.nimble("sports", 901, sequence=12), 200)
-        self.assertEqual((await self.flussonic("news", "delayed", sequence=11)).status_code, 403)
-        self.assertEqual([row["stream_name"] for row in await self.sessions()], ["sports"])
-        await self.age_nimble_session()
-        with patch("app.services.session_service.active_session_ids", new_callable=AsyncMock, return_value=set()):
-            self.assertEqual((await self.client.post("/api/sessions/cleanup")).status_code, 200)
-        self.assertEqual(await self.sessions(), [])
-        self.assertEqual((await self.flussonic("news", "delayed", sequence=11)).status_code, 403)
-
-    async def test_mixed_mode_rejects_missing_or_modified_playback_attempts(self):
-        valid_for_news = self.attempt("nimble", "news", 902, self.token, 30)
-        for query in (f"token={self.token}", f"token={self.token}&playback_attempt={valid_for_news}"):
-            response = await self.client.post("/auth/nimble", json={
-                "url": f"/live/sports/playlist.m3u8?{query}",
-                "ip": "192.0.2.1", "session_id": 902, "session_type": "HLS",
-            })
-            self.assertEqual(response.json(), {"return_code": 403})
-        flussonic = await self.client.get("/auth", params={"name": "news", "ip": "192.0.2.1", "token": self.token})
-        self.assertEqual(flussonic.json()["reason"], "missing_playback_attempt")
 
     async def test_cleanup_keeps_session_reapproved_during_lookup(self):
         self.assertEqual(await self.nimble("sports", 1001), 200)
@@ -246,7 +202,7 @@ class SharedPlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("reason=changed_since_lookup", "\n".join(captured.output))
         self.assertEqual([row["provider"] for row in await self.sessions()], ["nimble"])
 
-    async def test_both_callbacks_require_trusted_peers_in_mixed_mode(self):
+    async def test_both_callbacks_require_the_exact_peer_ip(self):
         async with AsyncClient(transport=ASGITransport(app=app, client=("192.0.2.99", 1000)),
                                base_url="http://backend") as client:
             flussonic = await client.get("/auth", params={"name": "news", "ip": "192.0.2.1", "token": self.token})
@@ -255,16 +211,43 @@ class SharedPlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(nimble.status_code, 403)
         self.assertEqual(await self.sessions(), [])
 
+    async def test_provider_callback_ips_can_be_distinct(self):
+        self.settings.nimble_callback_ip = "192.0.2.99"
+        denied = await self.client.post("/auth/nimble", json={})
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual((await self.flussonic("news", "first")).status_code, 200)
+
+        async with AsyncClient(transport=ASGITransport(app=app, client=("192.0.2.99", 1000)),
+                               base_url="http://backend") as client:
+            allowed = await client.post("/auth/nimble", json={
+                "url": f"/live/sports/playlist.m3u8?token={self.token}",
+                "ip": "192.0.2.1", "session_id": 902, "session_type": "HLS",
+            })
+            self.assertEqual(allowed.json(), {"return_code": 200})
+            denied = await client.get("/auth", params={"name": "news", "ip": "192.0.2.1", "token": self.token})
+            self.assertEqual(denied.status_code, 403)
+
     async def test_debug_events_correlate_handoffs_without_credentials(self):
         with self.assertLogs("app.services.validation", "DEBUG") as captured:
-            self.assertEqual((await self.flussonic("news", "first", sequence=20)).status_code, 200)
-            self.assertEqual(await self.nimble("sports", 1201, sequence=21), 200)
-            self.assertEqual((await self.flussonic("news", "first", sequence=20)).status_code, 403)
+            self.assertEqual((await self.flussonic("news", "first")).status_code, 200)
+            self.assertEqual(await self.nimble("sports", 1201), 200)
+            self.assertEqual((await self.flussonic("news", "first", "update_session")).status_code, 403)
         logs = "\n".join(captured.output)
         self.assertIn("playback.handoff", logs)
         self.assertIn("native_ref=1201", logs)
-        self.assertIn("incoming=20 latest=21", logs)
         self.assertIn("reason=stale_session", logs)
         self.assertNotIn(self.token, logs)
-        self.assertNotIn(self.attempt("nimble", "sports", 1201, self.token, 21), logs)
         self.assertNotIn("playlist.m3u8", logs)
+
+
+class PlaybackSettingsTests(unittest.TestCase):
+    def test_requires_both_ips_and_management_url(self):
+        settings = Settings(nimble_management_url=None, nimble_callback_ip="", flussonic_callback_ip="")
+        with self.assertRaisesRegex(RuntimeError, r"NIMBLE_MANAGEMENT_URL, NIMBLE_CALLBACK_IP, FLUSSONIC_CALLBACK_IP"):
+            settings.require_playback_settings()
+
+    def test_accepts_exact_shared_ip_and_rejects_network(self):
+        Settings(nimble_management_url="http://127.0.0.1:8082", nimble_callback_ip="127.0.0.1",
+                 flussonic_callback_ip="127.0.0.1").require_playback_settings()
+        with self.assertRaises(ValidationError):
+            Settings(nimble_callback_ip="127.0.0.0/24")

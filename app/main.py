@@ -86,7 +86,8 @@ async def cleanup_old_logs_task() -> None:
 async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
     """Lifespan context manager for startup and shutdown events."""
     # Startup
-    logger.info("Starting Flussonic Auth Backend...")
+    settings.require_playback_settings()
+    logger.info("Starting RuTV Auth Backend...")
     await init_db()
     logger.info(f"Server starting on {settings.api_host}:{settings.api_port}")
 

@@ -1,9 +1,7 @@
 """Authorize playback and admit it to the shared per-user session pool."""
 
-import hmac
 import json
 import logging
-import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
@@ -15,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import Settings
 from app.enums import AccessResult, TokenStatus
 from app.exceptions import DatabaseError
-from app.models.session import ActiveSession, PlaybackOrder
+from app.models.session import ActiveSession
 from app.models.token import Token
 from app.services.access_log_service import AccessLogService
 from app.services.session_service import SessionService
@@ -23,20 +21,6 @@ from app.services.token_service import TokenService
 from app.utils.session_id import generate_session_id
 
 logger = logging.getLogger(__name__)
-
-
-def verify_playback_attempt(value: str, token: str, stream_name: str, secret: str) -> int:
-    sequence_text, separator, signature = value.partition(".")
-    if not separator or not re.fullmatch(r"[1-9][0-9]{0,18}", sequence_text):
-        raise ValueError("Invalid playback sequence")
-    sequence = int(sequence_text)
-    if sequence > 2**63 - 1 or not re.fullmatch(r"[0-9a-f]{64}", signature):
-        raise ValueError("Invalid playback attempt")
-    payload = json.dumps([sequence, token, stream_name], ensure_ascii=False, separators=(",", ":")).encode()
-    expected = hmac.digest(secret.encode(), payload, "sha256").hex()
-    if not hmac.compare_digest(expected, signature):
-        raise ValueError("Invalid playback signature")
-    return sequence
 
 
 @dataclass(frozen=True)
@@ -48,7 +32,6 @@ class PlaybackRequest:
     provider: str = "flussonic"
     native_session_id: str | None = None
     is_update: bool = False
-    sequence: int | None = None
 
     @property
     def legacy_key(self) -> str:
@@ -56,9 +39,9 @@ class PlaybackRequest:
 
     @property
     def callback_key(self) -> str:
-        if self.native_session_id is None and self.sequence is None and self.provider == "flussonic":
+        if self.native_session_id is None and self.provider == "flussonic":
             return self.legacy_key
-        fields = [self.provider, self.native_session_id, self.sequence, self.legacy_key]
+        fields = [self.provider, self.native_session_id, self.legacy_key]
         return sha256(json.dumps(fields).encode()).hexdigest()
 
 
@@ -94,9 +77,9 @@ class ValidationService:
                 native_ref = sha256(native_ref.encode()).hexdigest()[:12]
             logger.debug(
                 "playback.decision provider=%s user=%r channel=%r ip=%r protocol=%r native_ref=%s "
-                "callback=%s sequence=%s update=%s allowed=%s reason=%s limit=%s",
+                "callback=%s update=%s allowed=%s reason=%s limit=%s",
                 playback.provider, decision.user_id, playback.stream_name, playback.client_ip,
-                playback.protocol, native_ref, playback.callback_key[:12], playback.sequence,
+                playback.protocol, native_ref, playback.callback_key[:12],
                 playback.is_update, decision.allowed, decision.reason, decision.max_sessions,
             )
             return decision
@@ -147,28 +130,11 @@ class ValidationService:
         same_viewer = [session for session in active if (session.token_id, session.client_ip) == viewer]
         current = next((
             session for session in same_viewer
-            if session.callback_key == callback_key or (
-                playback.provider == "flussonic" and session.callback_key is None
-                and session.session_id == playback.legacy_key and playback.sequence is None
-            )
+            if session.provider == playback.provider and session.stream_name == playback.stream_name
+            and (session.native_session_id == playback.native_session_id or (
+                playback.provider == "flussonic" and session.session_id == playback.legacy_key
+            ))
         ), None)
-        order = await db.get(PlaybackOrder, viewer, populate_existing=True) if (
-            settings.mixed_playback_enabled or playback.sequence is not None
-        ) else None
-        if playback.sequence is None and settings.mixed_playback_enabled:
-            if current is None or order is not None or not playback.is_update:
-                return AuthorizationDecision(False, "missing_playback_attempt", owner, max_sessions)
-        if playback.sequence is not None:
-            if order is not None and playback.sequence <= order.sequence:
-                if (
-                    playback.sequence < order.sequence or order.callback_key != callback_key
-                    or (playback.provider == "nimble" and current is None)
-                ):
-                    logger.debug("playback.stale_order user=%r incoming=%s latest=%s", owner, playback.sequence, order.sequence)
-                    return AuthorizationDecision(False, "stale_session", owner, max_sessions)
-            elif playback.is_update:
-                return AuthorizationDecision(False, "stale_session", owner, max_sessions)
-
         expires_at = now + timedelta(seconds=settings.auth_duration) if playback.provider == "flussonic" else None
         if current is not None:
             current.callback_key = callback_key
@@ -185,8 +151,6 @@ class ValidationService:
         )]
         if playback.is_update and previous:
             return AuthorizationDecision(False, "stale_session", owner, max_sessions)
-        if playback.sequence is None and any(session.provider == "nimble" for session in previous):
-            return AuthorizationDecision(False, "missing_playback_attempt", owner, max_sessions)
 
         other_viewers = {(session.token_id, session.client_ip) for session in active} - {viewer}
         if not same_viewer and len(other_viewers) >= max_sessions:
@@ -195,9 +159,9 @@ class ValidationService:
         for session in previous:
             logger.debug(
                 "playback.handoff_pending user=%r from_provider=%s from_channel=%r from_callback=%s "
-                "to_provider=%s to_channel=%r to_callback=%s sequence=%s",
+                "to_provider=%s to_channel=%r to_callback=%s",
                 owner, session.provider, session.stream_name, (session.callback_key or session.session_id)[:12],
-                playback.provider, playback.stream_name, callback_key[:12], playback.sequence,
+                playback.provider, playback.stream_name, callback_key[:12],
             )
             await db.delete(session)
         # A Flussonic refresh can land after expiry and before the cleanup job.
@@ -206,14 +170,6 @@ class ValidationService:
             await db.delete(expired)
         if previous or expired is not None:
             await db.flush()
-
-        if playback.sequence is not None:
-            if order is None:
-                db.add(PlaybackOrder(token_id=token.id, client_ip=playback.client_ip,
-                                     sequence=playback.sequence, callback_key=callback_key))
-            else:
-                order.sequence = playback.sequence
-                order.callback_key = callback_key
 
         db.add(ActiveSession(
             session_id=callback_key, callback_key=callback_key, provider=playback.provider,

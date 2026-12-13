@@ -2,11 +2,11 @@
 
 A FastAPI playback authorization backend for Flussonic Media Server and Nimble Streamer with token access controls and shared per-user session limits.
 
-See the [changelog](CHANGELOG.md) for changes and deployment notes. Flussonic-only playback works with existing URLs. Mixed playback requires the [Nimble setup](#nimble-live-hls-authorization).
+See the [changelog](CHANGELOG.md) for changes and deployment notes. Configure [both playback callbacks](#nimble-live-hls-authorization) before starting the backend.
 
 ## Features
 
-- **Token-Based Authorization** - Token validation for Flussonic and opt-in Nimble live HLS
+- **Token-Based Authorization** - Token validation for Flussonic and Nimble live HLS
 - **Concurrent Session Limiting** - Control maximum simultaneous streams per user with race condition prevention
 - **Idempotent Rechecks** - Concurrent identical auth checks are handled as rechecks instead of failing
 - **Access Control Lists** - IP whitelist and stream whitelist per token
@@ -34,7 +34,7 @@ See the [changelog](CHANGELOG.md) for changes and deployment notes. Flussonic-on
 ### Using Docker (Recommended)
 
 ```bash
-# Copy environment template
+# Copy the template and replace the example media-server IP
 cp .env.example .env
 
 # Start PostgreSQL and apply migrations before starting the backend
@@ -69,6 +69,7 @@ source .venv/bin/activate
 ```bash
 docker compose up -d --wait db
 export database_url=postgresql://auth_user:auth_password@localhost:5433/auth_backend
+export NIMBLE_MANAGEMENT_URL=http://192.0.2.10:8082 NIMBLE_CALLBACK_IP=192.0.2.10 FLUSSONIC_CALLBACK_IP=192.0.2.10
 alembic upgrade head
 ```
 
@@ -133,7 +134,6 @@ All configuration is done via environment variables. Copy `.env.example` to `.en
 | `proto` | string | No | Protocol (hls, rtmp, rtsp, etc.) |
 | `session_id` | string | No | Flussonic session ID |
 | `request_type` | string | No | `new_session` or `update_session` |
-| `qs` | string | No | Original playback query. Must carry `playback_attempt` for a new session in mixed mode. |
 
 **Success Response (HTTP 200):**
 ```
@@ -212,15 +212,15 @@ stream mystream {
 
 ## Nimble live HLS authorization
 
-Set `NIMBLE_MANAGEMENT_URL` to the private native API base URL for one Nimble server. Set `NIMBLE_CALLBACK_NETWORKS` and `FLUSSONIC_CALLBACK_NETWORKS` to the comma-separated callback source CIDRs for each server. Set `NIMBLE_MANAGEMENT_TOKEN` if the native API uses a token. If a proxy forwards callbacks, configure Uvicorn to trust forwarded addresses only from that proxy. Mixed playback also requires `PLAYBACK_ATTEMPT_SECRET`, shared with the RuTV component that signs playback attempts. Mixed playback is disabled by default.
+Set `NIMBLE_MANAGEMENT_URL` to Nimble's native API base URL. Set `NIMBLE_CALLBACK_IP` and `FLUSSONIC_CALLBACK_IP` to the exact source IP of each server as seen by the auth backend. Use the same IP in both fields if the callbacks share a source. These three settings are required. Set `NIMBLE_MANAGEMENT_TOKEN` when Nimble has a native API token. If a proxy forwards callbacks, configure Uvicorn to trust forwarded addresses only from that proxy.
 
-In WMSPanel under **Control → API setup → Servers push API**, configure the server's **Auth handler URL** as `https://your-auth-backend/auth/nimble`, select the protected application, and disable **Allow by default**. The supported live HLS URL shape is `/app/channel/playlist.m3u8?token=...`. The stream key defaults to `channel`. Set `NIMBLE_STREAM_NAME_WITH_APP=true` if RuTV keys that app's channels as `app/channel`.
+Put the values in `.env` in the auth backend checkout before the updated container starts. Verify the native management URL is reachable from the backend container. The browser keeps using the existing token-bearing playback URL.
 
-Run `alembic upgrade head` before starting the updated application. Before enabling mixed playback, the RuTV playback flow must append a signed `playback_attempt=<sequence>.<signature>` when a channel is selected. Use an increasing positive 64-bit integer per playback token, retain it for retries, and allocate a new value for each selection. The signature is the lowercase hex HMAC-SHA256 of the compact UTF-8 JSON array `[sequence, token, canonicalStreamName]` using `PLAYBACK_ATTEMPT_SECRET`. Flussonic must forward the parameter in `qs`. Mixed mode requires the marker on fresh playback. An unsigned Flussonic recheck can refresh a matching active legacy record until an ordered attempt takes over.
+In WMSPanel under **Control → API setup → Servers push API**, configure the server's **Auth handler URL** as `https://your-auth-backend/auth/nimble`, select the protected application, and disable **Allow by default**. For `/app/channel/playlist.m3u8?token=...`, the backend uses `channel` as the stream key.
 
-On staging, verify marker forwarding, viewer IP and token consistency across both servers, Nimble callback IDs against `/manage/sessions`, and rapid switches back to the original channel. Tune `NIMBLE_STARTUP_GRACE` from the delay observed before a new authorization appears in the native API.
+Run `alembic upgrade head` before starting the updated application. Verify that both servers report the same viewer IP and token on a switch, and that Nimble callback IDs match `/manage/sessions`. New playback requests are handled in arrival order. Flussonic rechecks for the previous channel cannot replace the current channel.
 
-Set `LOG_LEVEL=DEBUG` to trace callback rejections, stale ordering, pending handoffs, committed authorization decisions, Nimble management responses, and reconciliation outcomes. Correlate events with the shortened callback key and playback sequence. Nimble also logs its numeric native session ID. These events omit tokens, signatures, and playback URLs.
+Set `LOG_LEVEL=DEBUG` to trace callback rejections, authorization decisions, handoffs, and Nimble reconciliation. Correlate events using the shortened callback key. Nimble also logs its numeric native session ID. These events omit tokens and playback URLs.
 
 ## Usage Examples
 
@@ -380,8 +380,6 @@ auth-backend/
 
 **ActiveSession** records the provider, stream, viewer, and session timestamps. Nimble records can remain after token deletion so playback keeps counting until it ends. Flussonic records expire by time.
 
-**PlaybackOrder** records the latest approved sequence for a token and viewer IP so delayed callbacks cannot undo a channel switch.
-
 **AccessLog** - Audit trail
 - All authorization attempts (allowed/denied)
 - User, stream, IP, protocol tracking
@@ -424,7 +422,7 @@ API_KEY=your-generated-key
 curl -H "X-API-Key: your-generated-key" http://localhost:8090/api/tokens
 ```
 
-**Note:** Set `FLUSSONIC_CALLBACK_NETWORKS` to restrict `/auth` to Flussonic. Mixed playback requires callback allowlists for both servers.
+The playback endpoints restrict callers to `FLUSSONIC_CALLBACK_IP` and `NIMBLE_CALLBACK_IP` respectively. Both settings can use the same IP.
 
 ## Docker
 

@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import BigInteger, DateTime, ForeignKey, Integer, String
+from sqlalchemy import DateTime, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.sql import func
 
@@ -36,14 +36,3 @@ class ActiveSession(Base):
             f"<ActiveSession(id={self.id}, session_id={session_preview}..., "
             f"user_id={self.user_id}, stream={self.stream_name})>"
         )
-
-
-class PlaybackOrder(Base):
-    """Latest approved playback attempt for a token and viewer IP."""
-
-    __tablename__ = "playback_orders"
-
-    token_id: Mapped[int] = mapped_column(ForeignKey("tokens.id", ondelete="CASCADE"), primary_key=True)
-    client_ip: Mapped[str] = mapped_column(String(45), primary_key=True)
-    sequence: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    callback_key: Mapped[str] = mapped_column(String(64), nullable=False)

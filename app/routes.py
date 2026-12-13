@@ -3,7 +3,6 @@
 import logging
 from datetime import datetime
 from typing import Annotated
-from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
@@ -18,10 +17,10 @@ from app.schemas.auth import DeniedResponse
 from app.schemas.management import AccessLogResponse, SessionResponse, TokenCreate, TokenResponse, TokenUpdate
 from app.db import get_db
 from app.services.access_log_service import AccessLogService
-from app.services.nimble import NimbleCallback, NimbleUnavailable, single_query_value, trusted_callback
+from app.services.nimble import NimbleCallback, NimbleUnavailable, trusted_callback
 from app.services.session_service import SessionService
 from app.services.token_service import TokenService
-from app.services.validation import PlaybackRequest, ValidationService, verify_playback_attempt
+from app.services.validation import PlaybackRequest, ValidationService
 
 logger = logging.getLogger(__name__)
 
@@ -76,13 +75,12 @@ async def authorize(
     proto: Annotated[str, Query(description="Protocol (hls, rtmp, rtsp, etc.)", max_length=20)] = "unknown",
     session_id: Annotated[str | None, Query(max_length=255)] = None,
     request_type: Annotated[str | None, Query()] = None,
-    qs: Annotated[str | None, Query(max_length=8192)] = None,
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings_dependency),
 ) -> Response:
     """Main authorization endpoint called by Flussonic Media Server.
 
-    Mixed playback requires a configured Flussonic callback network.
+    Requests must originate from the configured Flussonic callback IP.
     It is called by Flussonic for every stream access request.
 
     Success Response (HTTP 200):
@@ -109,7 +107,7 @@ async def authorize(
         HTTPException: On internal errors (500)
     """
     peer = request.client.host if request.client else None
-    if settings.flussonic_callback_networks and not trusted_callback(settings.flussonic_callback_networks, peer):
+    if not trusted_callback(settings.flussonic_callback_ip, peer):
         logger.warning("playback.callback_rejected provider=flussonic peer=%r reason=untrusted_peer", peer)
         return Response(status_code=status.HTTP_403_FORBIDDEN)
 
@@ -127,22 +125,11 @@ async def authorize(
             media_type="application/json",
         )
 
-    token = token.strip()
-    sequence = None
-    if settings.playback_attempt_secret and qs:
-        try:
-            attempt = single_query_value(parse_qs(qs, keep_blank_values=True, max_num_fields=64), "playback_attempt")
-            if attempt is not None:
-                sequence = verify_playback_attempt(attempt, token, name, settings.playback_attempt_secret)
-        except ValueError:
-            logger.debug("playback.callback_rejected provider=flussonic peer=%r reason=invalid_playback_attempt", peer)
-            return Response(status_code=status.HTTP_403_FORBIDDEN)
-
     try:
         decision = await ValidationService.validate_authorization(
             db, PlaybackRequest(
-                name, ip, token, proto, native_session_id=session_id,
-                is_update=request_type == "update_session", sequence=sequence,
+                name, ip, token.strip(), proto, native_session_id=session_id,
+                is_update=request_type == "update_session",
             ), settings,
         )
 
@@ -169,7 +156,6 @@ async def authorize(
             "token_not_yet_valid": "Token is not yet valid",
             "max_sessions_reached": f"Maximum concurrent sessions limit reached ({decision.max_sessions})",
             "stale_session": "Session was replaced or is no longer current",
-            "missing_playback_attempt": "A signed playback attempt is required",
             "ip_not_allowed": f"IP address {ip} is not authorized for this token",
             "stream_not_allowed": f"Stream '{name}' is not authorized for this token",
         }
@@ -208,35 +194,21 @@ async def authorize_nimble(
     settings: Settings = Depends(get_settings_dependency),
 ) -> JSONResponse:
     peer = request.client.host if request.client else None
-    if not settings.mixed_playback_enabled:
-        logger.warning("playback.callback_rejected provider=nimble peer=%r reason=mixed_playback_disabled", peer)
-        return JSONResponse({"return_code": 403}, status_code=403)
-    if not trusted_callback(settings.nimble_callback_networks, peer):
+    if not trusted_callback(settings.nimble_callback_ip, peer):
         logger.warning("playback.callback_rejected provider=nimble peer=%r reason=untrusted_peer", peer)
         return JSONResponse({"return_code": 403}, status_code=403)
 
     try:
         callback = NimbleCallback.model_validate(await request.json())
-        stream, token, session_id, attempt = callback.playback(settings.nimble_stream_name_with_app)
+        stream, token, session_id = callback.playback()
     except ValueError:
         logger.debug("playback.callback_rejected provider=nimble peer=%r reason=invalid_payload", peer)
         return JSONResponse({"return_code": 403})
-    if attempt is None:
-        logger.debug("playback.callback_rejected provider=nimble peer=%r native_ref=%s reason=missing_playback_attempt",
-                     peer, session_id)
-        return JSONResponse({"return_code": 403})
-    try:
-        sequence = verify_playback_attempt(attempt, token, stream, settings.playback_attempt_secret)
-    except ValueError:
-        logger.debug("playback.callback_rejected provider=nimble peer=%r native_ref=%s reason=invalid_playback_attempt",
-                     peer, session_id)
-        return JSONResponse({"return_code": 403})
-
     try:
         decision = await ValidationService.validate_authorization(
             db, PlaybackRequest(
                 stream, callback.ip, token, "hls", provider="nimble",
-                native_session_id=session_id, sequence=sequence,
+                native_session_id=session_id,
             ), settings,
         )
     except DatabaseError:

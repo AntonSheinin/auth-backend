@@ -1,6 +1,7 @@
 """Configuration settings for the auth backend."""
 
 from functools import lru_cache
+from ipaddress import ip_address
 
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -69,17 +70,11 @@ class Settings(BaseSettings):
     nimble_management_token: str | None = Field(
         default=None, validation_alias=AliasChoices("NIMBLE_MANAGEMENT_TOKEN", "nimble_management_token")
     )
-    nimble_callback_networks: str = Field(
-        default="", validation_alias=AliasChoices("NIMBLE_CALLBACK_NETWORKS", "nimble_callback_networks")
+    nimble_callback_ip: str = Field(
+        default="", validation_alias=AliasChoices("NIMBLE_CALLBACK_IP", "nimble_callback_ip")
     )
-    flussonic_callback_networks: str = Field(
-        default="", validation_alias=AliasChoices("FLUSSONIC_CALLBACK_NETWORKS", "flussonic_callback_networks")
-    )
-    playback_attempt_secret: str = Field(
-        default="", validation_alias=AliasChoices("PLAYBACK_ATTEMPT_SECRET", "playback_attempt_secret"), repr=False
-    )
-    nimble_stream_name_with_app: bool = Field(
-        default=False, validation_alias=AliasChoices("NIMBLE_STREAM_NAME_WITH_APP", "nimble_stream_name_with_app")
+    flussonic_callback_ip: str = Field(
+        default="", validation_alias=AliasChoices("FLUSSONIC_CALLBACK_IP", "flussonic_callback_ip")
     )
     nimble_startup_grace: int = Field(
         default=15, ge=1, le=300, validation_alias=AliasChoices("NIMBLE_STARTUP_GRACE", "nimble_startup_grace")
@@ -127,12 +122,19 @@ class Settings(BaseSettings):
         description="API key for management endpoints (optional)",
     )
 
-    @property
-    def mixed_playback_enabled(self) -> bool:
-        return bool(
-            self.nimble_management_url and self.nimble_callback_networks
-            and self.flussonic_callback_networks and self.playback_attempt_secret
-        )
+    @field_validator("nimble_callback_ip", "flussonic_callback_ip")
+    @classmethod
+    def validate_callback_ip(cls, value: str) -> str:
+        return str(ip_address(value.strip())) if value.strip() else ""
+
+    def require_playback_settings(self) -> None:
+        missing = [name for name, value in (
+            ("NIMBLE_MANAGEMENT_URL", self.nimble_management_url),
+            ("NIMBLE_CALLBACK_IP", self.nimble_callback_ip),
+            ("FLUSSONIC_CALLBACK_IP", self.flussonic_callback_ip),
+        ) if not value or not value.strip()]
+        if missing:
+            raise RuntimeError(f"Missing required playback settings: {', '.join(missing)}")
 
 
 @lru_cache
