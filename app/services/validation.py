@@ -1,15 +1,21 @@
-"""Validation service for authorization logic."""
+"""Authorize playback and admit it to the shared per-user session pool."""
 
-import asyncio
+import hmac
+import json
 import logging
-from datetime import datetime
+import re
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from hashlib import sha256
 
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
 from app.enums import AccessResult, TokenStatus
 from app.exceptions import DatabaseError
+from app.models.session import ActiveSession, PlaybackOrder
 from app.models.token import Token
 from app.services.access_log_service import AccessLogService
 from app.services.session_service import SessionService
@@ -19,263 +25,200 @@ from app.utils.session_id import generate_session_id
 logger = logging.getLogger(__name__)
 
 
+def verify_playback_attempt(value: str, token: str, stream_name: str, secret: str) -> int:
+    sequence_text, separator, signature = value.partition(".")
+    if not separator or not re.fullmatch(r"[1-9][0-9]{0,18}", sequence_text):
+        raise ValueError("Invalid playback sequence")
+    sequence = int(sequence_text)
+    if sequence > 2**63 - 1 or not re.fullmatch(r"[0-9a-f]{64}", signature):
+        raise ValueError("Invalid playback attempt")
+    payload = json.dumps([sequence, token, stream_name], ensure_ascii=False, separators=(",", ":")).encode()
+    expected = hmac.digest(secret.encode(), payload, "sha256").hex()
+    if not hmac.compare_digest(expected, signature):
+        raise ValueError("Invalid playback signature")
+    return sequence
+
+
+@dataclass(frozen=True)
+class PlaybackRequest:
+    stream_name: str
+    client_ip: str
+    token: str
+    protocol: str
+    provider: str = "flussonic"
+    native_session_id: str | None = None
+    is_update: bool = False
+    sequence: int | None = None
+
+    @property
+    def legacy_key(self) -> str:
+        return generate_session_id(self.stream_name, self.client_ip, self.token)
+
+    @property
+    def callback_key(self) -> str:
+        if self.native_session_id is None and self.sequence is None and self.provider == "flussonic":
+            return self.legacy_key
+        fields = [self.provider, self.native_session_id, self.sequence, self.legacy_key]
+        return sha256(json.dumps(fields).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class AuthorizationDecision:
+    allowed: bool
+    reason: str
+    user_id: str | None = None
+    max_sessions: int | None = None
+
+
 class ValidationService:
-    """Service for authorization validation logic with proper transaction management."""
-
-    @staticmethod
-    def _is_duplicate_session_insert(error: DatabaseError) -> bool:
-        """Check whether a DatabaseError came from duplicate session_id insertion."""
-        original = getattr(error, "original_error", None)
-        if not isinstance(original, IntegrityError):
-            return False
-
-        # Keep this broad across supported DBs/drivers (PostgreSQL/MySQL/SQLite).
-        message = str(original).lower()
-        return "duplicate" in message and "session_id" in message
-
     @staticmethod
     async def validate_authorization(
-        db: AsyncSession,
-        stream_name: str,
-        client_ip: str,
-        token: str,
-        protocol: str,
-        settings: Settings,
-    ) -> tuple[bool, str | None, Token | None]:
-        """Validate authorization request from Flussonic with race condition prevention.
-
-        This method uses SELECT FOR UPDATE to lock rows and prevent concurrent
-        sessions from exceeding the limit. The entire validation is wrapped in
-        a transaction that commits only on success.
-
-        Args:
-            db: Database session
-            stream_name: Stream name being accessed
-            client_ip: Client IP address
-            token: Authorization token string
-            protocol: Protocol used (hls, rtmp, etc.)
-            settings: Application settings
-
-        Returns:
-            Tuple of (is_allowed, denial_reason, token_object)
-            - is_allowed: True if access is granted
-            - denial_reason: Reason string if denied, None if allowed
-            - token_object: Token model if found, None otherwise
-
-        Raises:
-            DatabaseError: If database operation fails
-        """
+        db: AsyncSession, playback: PlaybackRequest, settings: Settings
+    ) -> AuthorizationDecision:
         try:
-            # 1. Look up token
-            token_obj = await TokenService.get_by_token(db, token)
-            if not token_obj:
-                await AccessLogService.log_access(
-                    db, token, None, stream_name, client_ip, protocol,
-                    AccessResult.DENIED, "token_not_found", settings
-                )
+            decision = await ValidationService._authorize(db, playback, settings)
+            if settings.nimble_management_url and decision.reason == "max_sessions_reached" and decision.user_id:
+                # Release the user's lock before querying the streaming server.
                 await db.commit()
-                return False, "token_not_found", None
+                await SessionService.reconcile_nimble(db, settings, decision.user_id)
+                decision = await ValidationService._authorize(db, playback, settings)
 
-            # 2. Check token status - must be explicitly ACTIVE
-            logger.info(f"Token status check: token_id={token_obj.id}, status='{token_obj.status}', expected_active='{TokenStatus.ACTIVE.value}'")
-            if token_obj.status != TokenStatus.ACTIVE.value:
-                # Determine specific denial reason based on status
-                if token_obj.status == TokenStatus.SUSPENDED.value:
-                    denial_reason = "token_suspended"
-                elif token_obj.status == TokenStatus.EXPIRED.value:
-                    denial_reason = "token_expired"
-                else:
-                    denial_reason = "token_invalid_status"
-
-                logger.warning(f"Token denied: status='{token_obj.status}', reason={denial_reason}")
-                await AccessLogService.log_access(
-                    db, token, token_obj.user_id, stream_name, client_ip, protocol,
-                    AccessResult.DENIED, denial_reason, settings
-                )
-                await db.commit()
-                return False, denial_reason, token_obj
-
-            # 3. Check validity period
-            now = datetime.now()
-            if now < token_obj.valid_from:
-                await AccessLogService.log_access(
-                    db, token, token_obj.user_id, stream_name, client_ip, protocol,
-                    AccessResult.DENIED, "token_not_yet_valid", settings
-                )
-                await db.commit()
-                return False, "token_not_yet_valid", token_obj
-
-            if token_obj.valid_until and now > token_obj.valid_until:
-                # Auto-expire the token
-                await TokenService.update_token(db, token_obj.id, status=TokenStatus.EXPIRED)
-                await AccessLogService.log_access(
-                    db, token, token_obj.user_id, stream_name, client_ip, protocol,
-                    AccessResult.DENIED, "token_expired", settings
-                )
-                await db.commit()
-                return False, "token_expired", token_obj
-
-            # 4. Check IP whitelist
-            allowed_ips = token_obj.get_allowed_ips()
-            if allowed_ips and client_ip not in allowed_ips:
-                await AccessLogService.log_access(
-                    db, token, token_obj.user_id, stream_name, client_ip, protocol,
-                    AccessResult.DENIED, "ip_not_allowed", settings
-                )
-                await db.commit()
-                return False, "ip_not_allowed", token_obj
-
-            # 5. Check stream whitelist
-            allowed_streams = token_obj.get_allowed_streams()
-            if allowed_streams and stream_name not in allowed_streams:
-                await AccessLogService.log_access(
-                    db, token, token_obj.user_id, stream_name, client_ip, protocol,
-                    AccessResult.DENIED, "stream_not_allowed", settings
-                )
-                await db.commit()
-                return False, "stream_not_allowed", token_obj
-
-            token_user_id = token_obj.user_id
-            token_id = token_obj.id
-
-            # 6. Check concurrent sessions limit with proper locking
-            session_id = generate_session_id(
-                stream_name,
-                client_ip,
-                token,
+            await AccessLogService.log_access(
+                db, playback.token, decision.user_id, playback.stream_name, playback.client_ip,
+                playback.protocol, AccessResult.ALLOWED if decision.allowed else AccessResult.DENIED,
+                decision.reason, settings,
             )
-            existing_session = await SessionService.get_by_session_id(db, session_id)
+            await db.commit()
+            native_ref = playback.native_session_id
+            if playback.provider == "flussonic" and native_ref:
+                native_ref = sha256(native_ref.encode()).hexdigest()[:12]
+            logger.debug(
+                "playback.decision provider=%s user=%r channel=%r ip=%r protocol=%r native_ref=%s "
+                "callback=%s sequence=%s update=%s allowed=%s reason=%s limit=%s",
+                playback.provider, decision.user_id, playback.stream_name, playback.client_ip,
+                playback.protocol, native_ref, playback.callback_key[:12], playback.sequence,
+                playback.is_update, decision.allowed, decision.reason, decision.max_sessions,
+            )
+            return decision
+        except (DatabaseError, SQLAlchemyError) as exc:
+            await db.rollback()
+            raise DatabaseError("validate_authorization", exc) from exc
 
-            if existing_session:
-                # This is a re-check (Flussonic checks every 3 minutes)
-                # Token status has already been validated above (suspended/expired checks)
-                # so we can safely extend the session
-                await SessionService.update_session_last_check(db, session_id, settings.auth_duration)
-                await AccessLogService.log_access(
-                    db, token, token_user_id, stream_name, client_ip, protocol,
-                    AccessResult.ALLOWED, "session_recheck", settings
-                )
-                await db.commit()
-                return True, None, token_obj
+    @staticmethod
+    async def _authorize(
+        db: AsyncSession, playback: PlaybackRequest, settings: Settings
+    ) -> AuthorizationDecision:
+        owner = await db.scalar(select(Token.user_id).where(Token.token == playback.token))
+        if owner is None:
+            return AuthorizationDecision(False, "token_not_found")
+        await SessionService.lock_user(db, owner)
+        token = await TokenService.get_by_token(db, playback.token)
+        if token is None or token.user_id != owner:
+            return AuthorizationDecision(False, "token_not_found")
+
+        now = datetime.now()
+        if token.status != TokenStatus.ACTIVE.value:
+            reason = {
+                TokenStatus.SUSPENDED.value: "token_suspended",
+                TokenStatus.EXPIRED.value: "token_expired",
+            }.get(token.status, "token_invalid_status")
+            return AuthorizationDecision(False, reason, owner)
+        if token.valid_from > now:
+            return AuthorizationDecision(False, "token_not_yet_valid", owner)
+        if token.valid_until is not None and token.valid_until < now:
+            await TokenService.update_token(db, token.id, status=TokenStatus.EXPIRED)
+            return AuthorizationDecision(False, "token_expired", owner)
+        if (allowed_ips := token.get_allowed_ips()) and playback.client_ip not in allowed_ips:
+            return AuthorizationDecision(False, "ip_not_allowed", owner)
+        if (allowed_streams := token.get_allowed_streams()) and playback.stream_name not in allowed_streams:
+            return AuthorizationDecision(False, "stream_not_allowed", owner)
+
+        limit = await db.scalar(select(func.min(Token.max_sessions)).where(
+            Token.user_id == owner,
+            Token.status == TokenStatus.ACTIVE.value,
+            Token.valid_from <= now,
+            (Token.valid_until.is_(None)) | (Token.valid_until >= now),
+        ))
+        max_sessions = limit if limit is not None else token.max_sessions
+
+        callback_key = playback.callback_key
+        active = await SessionService.get_active_sessions_by_user(db, owner, for_update=True)
+        viewer = (token.id, playback.client_ip)
+        same_viewer = [session for session in active if (session.token_id, session.client_ip) == viewer]
+        current = next((
+            session for session in same_viewer
+            if session.callback_key == callback_key or (
+                playback.provider == "flussonic" and session.callback_key is None
+                and session.session_id == playback.legacy_key and playback.sequence is None
+            )
+        ), None)
+        order = await db.get(PlaybackOrder, viewer, populate_existing=True) if (
+            settings.mixed_playback_enabled or playback.sequence is not None
+        ) else None
+        if playback.sequence is None and settings.mixed_playback_enabled:
+            if current is None or order is not None or not playback.is_update:
+                return AuthorizationDecision(False, "missing_playback_attempt", owner, max_sessions)
+        if playback.sequence is not None:
+            if order is not None and playback.sequence <= order.sequence:
+                if (
+                    playback.sequence < order.sequence or order.callback_key != callback_key
+                    or (playback.provider == "nimble" and current is None)
+                ):
+                    logger.debug("playback.stale_order user=%r incoming=%s latest=%s", owner, playback.sequence, order.sequence)
+                    return AuthorizationDecision(False, "stale_session", owner, max_sessions)
+            elif playback.is_update:
+                return AuthorizationDecision(False, "stale_session", owner, max_sessions)
+
+        expires_at = now + timedelta(seconds=settings.auth_duration) if playback.provider == "flussonic" else None
+        if current is not None:
+            current.callback_key = callback_key
+            current.native_session_id = playback.native_session_id
+            current.last_checked_at = now
+            current.expires_at = expires_at
+            return AuthorizationDecision(True, "session_recheck", owner, max_sessions)
+
+        previous = [session for session in same_viewer if (
+            session.stream_name != playback.stream_name or (
+                playback.native_session_id is not None and session.provider == playback.provider
+                and session.native_session_id == playback.native_session_id
+            )
+        )]
+        if playback.is_update and previous:
+            return AuthorizationDecision(False, "stale_session", owner, max_sessions)
+        if playback.sequence is None and any(session.provider == "nimble" for session in previous):
+            return AuthorizationDecision(False, "missing_playback_attempt", owner, max_sessions)
+
+        other_viewers = {(session.token_id, session.client_ip) for session in active} - {viewer}
+        if not same_viewer and len(other_viewers) >= max_sessions:
+            return AuthorizationDecision(False, "max_sessions_reached", owner, max_sessions)
+
+        for session in previous:
+            logger.debug(
+                "playback.handoff_pending user=%r from_provider=%s from_channel=%r from_callback=%s "
+                "to_provider=%s to_channel=%r to_callback=%s sequence=%s",
+                owner, session.provider, session.stream_name, (session.callback_key or session.session_id)[:12],
+                playback.provider, playback.stream_name, callback_key[:12], playback.sequence,
+            )
+            await db.delete(session)
+        # A Flussonic refresh can land after expiry and before the cleanup job.
+        expired = await SessionService.get_by_session_id(db, callback_key)
+        if expired is not None:
+            await db.delete(expired)
+        if previous or expired is not None:
+            await db.flush()
+
+        if playback.sequence is not None:
+            if order is None:
+                db.add(PlaybackOrder(token_id=token.id, client_ip=playback.client_ip,
+                                     sequence=playback.sequence, callback_key=callback_key))
             else:
-                # New session attempt - CRITICAL: Use SELECT FOR UPDATE to prevent race conditions
-                # Lock existing sessions for this user to prevent concurrent insertions
-                active_sessions = await SessionService.get_active_sessions_for_update(
-                    db, token_user_id, exclude_session_id=session_id
-                )
+                order.sequence = playback.sequence
+                order.callback_key = callback_key
 
-                # Channel switch handling: for the same token+IP, keep only the latest stream session.
-                # This prevents "can't switch channel" when old stream sessions are still alive.
-                sessions_from_same_source = [
-                    s for s in active_sessions
-                    if s.client_ip == client_ip and s.token_id == token_id
-                ]
-
-                for old_session in sessions_from_same_source:
-                    logger.info(
-                        "Channel switch detected: replacing old session "
-                        f"(user={token_user_id}, ip={client_ip}, old_stream={old_session.stream_name}, "
-                        f"new_stream={stream_name})"
-                    )
-                    await SessionService.delete_session_by_id(db, old_session.id)
-
-                remaining_sessions = [s for s in active_sessions if s not in sessions_from_same_source]
-                active_count = len(remaining_sessions)
-
-                if active_count >= token_obj.max_sessions:
-                    await AccessLogService.log_access(
-                        db, token, token_user_id, stream_name, client_ip, protocol,
-                        AccessResult.DENIED,
-                        f"max_sessions_reached ({active_count}/{token_obj.max_sessions})",
-                        settings
-                    )
-                    await db.commit()
-                    return False, "max_sessions_reached", token_obj
-
-                # Create new session within the same transaction (locks held until commit).
-                # If a concurrent identical request inserts first, treat duplicate insert as recheck.
-                try:
-                    await SessionService.create_session(
-                        db=db,
-                        session_id=session_id,
-                        token_id=token_id,
-                        user_id=token_user_id,
-                        stream_name=stream_name,
-                        client_ip=client_ip,
-                        protocol=protocol,
-                        auth_duration=settings.auth_duration,
-                    )
-
-                    await AccessLogService.log_access(
-                        db, token, token_user_id, stream_name, client_ip, protocol,
-                        AccessResult.ALLOWED, "new_session", settings
-                    )
-                    await db.commit()
-                    return True, None, token_obj
-                except DatabaseError as e:
-                    if not ValidationService._is_duplicate_session_insert(e):
-                        raise
-
-                    # The transaction is aborted after integrity errors; reset it before re-reading.
-                    await db.rollback()
-                    logger.info(
-                        "Concurrent session insert detected; converting to session_recheck "
-                        f"(user={token_user_id}, stream={stream_name}, ip={client_ip})"
-                    )
-
-                    # Winner transaction may not be committed yet, so poll briefly.
-                    for _ in range(5):
-                        concurrent_session = await SessionService.get_by_session_id(db, session_id)
-                        if concurrent_session:
-                            await SessionService.update_session_last_check(db, session_id, settings.auth_duration)
-                            await AccessLogService.log_access(
-                                db, token, token_user_id, stream_name, client_ip, protocol,
-                                AccessResult.ALLOWED, "session_recheck", settings
-                            )
-                            await db.commit()
-                            return True, None, token_obj
-                        await asyncio.sleep(0.05)
-
-                    # If still not visible, retry creation once on a clean transaction.
-                    await SessionService.create_session(
-                        db=db,
-                        session_id=session_id,
-                        token_id=token_id,
-                        user_id=token_user_id,
-                        stream_name=stream_name,
-                        client_ip=client_ip,
-                        protocol=protocol,
-                        auth_duration=settings.auth_duration,
-                    )
-                    await AccessLogService.log_access(
-                        db, token, token_user_id, stream_name, client_ip, protocol,
-                        AccessResult.ALLOWED, "new_session", settings
-                    )
-                    await db.commit()
-                    return True, None, token_obj
-
-        except (DatabaseError, SQLAlchemyError) as e:
-            # Rollback on any database error to maintain consistency
-            await db.rollback()
-            logger.error(
-                f"Database error during authorization validation: {e}",
-                extra={
-                    "stream_name": stream_name,
-                    "client_ip": client_ip,
-                    "token_preview": token[:8] + "..." if len(token) > 8 else token,
-                },
-                exc_info=True,
-            )
-            raise DatabaseError("validate_authorization", e) from e
-        except Exception as e:
-            # Rollback on any unexpected error
-            await db.rollback()
-            logger.error(
-                f"Unexpected error during authorization validation: {e}",
-                extra={
-                    "stream_name": stream_name,
-                    "client_ip": client_ip,
-                },
-                exc_info=True,
-            )
-            raise
+        db.add(ActiveSession(
+            session_id=callback_key, callback_key=callback_key, provider=playback.provider,
+            native_session_id=playback.native_session_id, token_id=token.id, user_id=owner,
+            stream_name=playback.stream_name, client_ip=playback.client_ip,
+            protocol=playback.protocol, started_at=now, last_checked_at=now, expires_at=expires_at,
+        ))
+        return AuthorizationDecision(True, "new_session", owner, max_sessions)

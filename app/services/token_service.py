@@ -4,13 +4,15 @@ import logging
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.enums import TokenStatus
 from app.exceptions import DatabaseError, TokenNotFoundError
+from app.models.session import ActiveSession
 from app.models.token import Token
+from app.services.session_service import SessionService
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +132,7 @@ class TokenService:
             This method does NOT commit. Caller must commit the transaction.
         """
         try:
+            await SessionService.lock_user(db, user_id)
             db_token = Token(
                 token=token,
                 user_id=user_id,
@@ -173,6 +176,10 @@ class TokenService:
             This method does NOT commit. Caller must commit the transaction.
         """
         try:
+            owner = await db.scalar(select(Token.user_id).where(Token.id == token_id))
+            if owner is None:
+                raise TokenNotFoundError(str(token_id))
+            await SessionService.lock_user(db, owner)
             db_token = await TokenService.get_by_id(db, token_id)
             if not db_token:
                 raise TokenNotFoundError(str(token_id))
@@ -223,10 +230,17 @@ class TokenService:
             This method does NOT commit. Caller must commit the transaction.
         """
         try:
+            owner = await db.scalar(select(Token.user_id).where(Token.id == token_id))
+            if owner is None:
+                raise TokenNotFoundError(str(token_id))
+            await SessionService.lock_user(db, owner)
             db_token = await TokenService.get_by_id(db, token_id)
             if not db_token:
                 raise TokenNotFoundError(str(token_id))
 
+            await db.execute(delete(ActiveSession).where(
+                ActiveSession.token_id == token_id, ActiveSession.provider == "flussonic"
+            ))
             await db.delete(db_token)
             await db.flush()
         except TokenNotFoundError:

@@ -3,8 +3,11 @@
 import logging
 from datetime import datetime
 from typing import Annotated
+from urllib.parse import parse_qs
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
@@ -15,9 +18,10 @@ from app.schemas.auth import DeniedResponse
 from app.schemas.management import AccessLogResponse, SessionResponse, TokenCreate, TokenResponse, TokenUpdate
 from app.db import get_db
 from app.services.access_log_service import AccessLogService
+from app.services.nimble import NimbleCallback, NimbleUnavailable, single_query_value, trusted_callback
 from app.services.session_service import SessionService
 from app.services.token_service import TokenService
-from app.services.validation import ValidationService
+from app.services.validation import PlaybackRequest, ValidationService, verify_playback_attempt
 
 logger = logging.getLogger(__name__)
 
@@ -65,16 +69,20 @@ def verify_api_key(
 @auth_router.get("/auth")
 @auth_router.post("/auth")
 async def authorize(
+    request: Request,
     name: Annotated[str, Query(description="Stream name", min_length=1, max_length=255)],
     ip: Annotated[str, Query(description="Client IP address", min_length=1, max_length=45)],
     token: Annotated[str | None, Query(description="Authorization token", max_length=255)] = None,
     proto: Annotated[str, Query(description="Protocol (hls, rtmp, rtsp, etc.)", max_length=20)] = "unknown",
+    session_id: Annotated[str | None, Query(max_length=255)] = None,
+    request_type: Annotated[str | None, Query()] = None,
+    qs: Annotated[str | None, Query(max_length=8192)] = None,
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings_dependency),
 ) -> Response:
     """Main authorization endpoint called by Flussonic Media Server.
 
-    This endpoint is PUBLIC and does not require API key authentication.
+    Mixed playback requires a configured Flussonic callback network.
     It is called by Flussonic for every stream access request.
 
     Success Response (HTTP 200):
@@ -100,6 +108,11 @@ async def authorize(
     Raises:
         HTTPException: On internal errors (500)
     """
+    peer = request.client.host if request.client else None
+    if settings.flussonic_callback_networks and not trusted_callback(settings.flussonic_callback_networks, peer):
+        logger.warning("playback.callback_rejected provider=flussonic peer=%r reason=untrusted_peer", peer)
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+
     if not token or not token.strip():
         logger.warning(f"Access DENIED: reason=missing_token, stream={name}, ip={ip}")
         error_response = DeniedResponse(
@@ -115,34 +128,37 @@ async def authorize(
         )
 
     token = token.strip()
-    # Mask token in logs for security
-    token_preview = token[:8] + "..." if len(token) > 8 else token
-    logger.info(f"Auth request: stream={name}, ip={ip}, token={token_preview}, proto={proto}")
+    sequence = None
+    if settings.playback_attempt_secret and qs:
+        try:
+            attempt = single_query_value(parse_qs(qs, keep_blank_values=True, max_num_fields=64), "playback_attempt")
+            if attempt is not None:
+                sequence = verify_playback_attempt(attempt, token, name, settings.playback_attempt_secret)
+        except ValueError:
+            logger.debug("playback.callback_rejected provider=flussonic peer=%r reason=invalid_playback_attempt", peer)
+            return Response(status_code=status.HTTP_403_FORBIDDEN)
 
     try:
-        # Validate authorization
-        is_allowed, denial_reason, token_obj = await ValidationService.validate_authorization(
-            db=db,
-            stream_name=name,
-            client_ip=ip,
-            token=token,
-            protocol=proto,
-            settings=settings,
+        decision = await ValidationService.validate_authorization(
+            db, PlaybackRequest(
+                name, ip, token, proto, native_session_id=session_id,
+                is_update=request_type == "update_session", sequence=sequence,
+            ), settings,
         )
 
-        if is_allowed and token_obj:
+        if decision.allowed:
             # Access granted - return 200 with headers
-            logger.info(f"Access GRANTED: user_id={token_obj.user_id}, stream={name}")
+            logger.info(f"Access GRANTED: user_id={decision.user_id}, stream={name}")
 
             response = Response(status_code=status.HTTP_200_OK)
-            response.headers["X-UserId"] = token_obj.user_id
-            response.headers["X-Max-Sessions"] = str(token_obj.max_sessions)
+            response.headers["X-UserId"] = decision.user_id or ""
+            response.headers["X-Max-Sessions"] = str(decision.max_sessions)
             response.headers["X-AuthDuration"] = str(settings.auth_duration)
 
             return response
 
         # Access denied - return 403 with JSON error
-        logger.warning(f"Access DENIED: reason={denial_reason}, stream={name}, ip={ip}")
+        logger.warning(f"Access DENIED: reason={decision.reason}, stream={name}, ip={ip}")
 
         error_messages = {
             "token_not_found": "Invalid or unknown token",
@@ -151,16 +167,18 @@ async def authorize(
             "token_expired": "Token has expired",
             "token_invalid_status": "Token has an invalid status",
             "token_not_yet_valid": "Token is not yet valid",
-            "max_sessions_reached": f"Maximum concurrent sessions limit reached ({token_obj.max_sessions if token_obj else 'N/A'})",
+            "max_sessions_reached": f"Maximum concurrent sessions limit reached ({decision.max_sessions})",
+            "stale_session": "Session was replaced or is no longer current",
+            "missing_playback_attempt": "A signed playback attempt is required",
             "ip_not_allowed": f"IP address {ip} is not authorized for this token",
             "stream_not_allowed": f"Stream '{name}' is not authorized for this token",
         }
 
         error_response = DeniedResponse(
             error="access_denied",
-            reason=denial_reason or "unknown",
-            message=error_messages.get(denial_reason or "", "Access denied"),
-            user_id=token_obj.user_id if token_obj else None,
+            reason=decision.reason,
+            message=error_messages.get(decision.reason, "Access denied"),
+            user_id=decision.user_id,
         )
 
         return Response(
@@ -170,17 +188,61 @@ async def authorize(
         )
 
     except DatabaseError as e:
-        logger.error(f"Database error during authorization: {e}", exc_info=True)
+        logger.error("Database error during Flussonic authorization")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Internal server error during authorization",
         ) from e
     except Exception as e:
-        logger.error(f"Unexpected error during authorization: {e}", exc_info=True)
+        logger.error("Unexpected error during Flussonic authorization error_type=%s", type(e).__name__)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Internal server error",
         ) from e
+
+
+@auth_router.post("/auth/nimble")
+async def authorize_nimble(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings_dependency),
+) -> JSONResponse:
+    peer = request.client.host if request.client else None
+    if not settings.mixed_playback_enabled:
+        logger.warning("playback.callback_rejected provider=nimble peer=%r reason=mixed_playback_disabled", peer)
+        return JSONResponse({"return_code": 403}, status_code=403)
+    if not trusted_callback(settings.nimble_callback_networks, peer):
+        logger.warning("playback.callback_rejected provider=nimble peer=%r reason=untrusted_peer", peer)
+        return JSONResponse({"return_code": 403}, status_code=403)
+
+    try:
+        callback = NimbleCallback.model_validate(await request.json())
+        stream, token, session_id, attempt = callback.playback(settings.nimble_stream_name_with_app)
+    except ValueError:
+        logger.debug("playback.callback_rejected provider=nimble peer=%r reason=invalid_payload", peer)
+        return JSONResponse({"return_code": 403})
+    if attempt is None:
+        logger.debug("playback.callback_rejected provider=nimble peer=%r native_ref=%s reason=missing_playback_attempt",
+                     peer, session_id)
+        return JSONResponse({"return_code": 403})
+    try:
+        sequence = verify_playback_attempt(attempt, token, stream, settings.playback_attempt_secret)
+    except ValueError:
+        logger.debug("playback.callback_rejected provider=nimble peer=%r native_ref=%s reason=invalid_playback_attempt",
+                     peer, session_id)
+        return JSONResponse({"return_code": 403})
+
+    try:
+        decision = await ValidationService.validate_authorization(
+            db, PlaybackRequest(
+                stream, callback.ip, token, "hls", provider="nimble",
+                native_session_id=session_id, sequence=sequence,
+            ), settings,
+        )
+    except DatabaseError:
+        logger.error("Database error during Nimble authorization")
+        return JSONResponse({"return_code": 403}, status_code=503)
+    return JSONResponse({"return_code": 200 if decision.allowed else 403})
 
 
 # ============================================================================
@@ -368,8 +430,7 @@ async def delete_token(
 ) -> None:
     """Delete a token.
 
-    Note: Due to CASCADE DELETE, all active sessions associated with this token
-    will also be deleted automatically.
+    Nimble playback remains counted until the server confirms it has ended.
 
     Args:
         token_id: Token ID to delete
@@ -471,6 +532,7 @@ async def terminate_session(
     session_id: str,
     db: AsyncSession = Depends(get_db),
     _: None = Depends(verify_api_key),
+    settings: Settings = Depends(get_settings_dependency),
 ) -> None:
     """Terminate a specific session.
 
@@ -483,13 +545,16 @@ async def terminate_session(
         HTTPException: If session not found (404) or database error (500)
     """
     try:
-        await SessionService.delete_session(db, session_id)
+        await SessionService.delete_session(db, session_id, settings)
         await db.commit()
         logger.info(f"Session terminated: {session_id[:10]}...")
     except SessionNotFoundError as e:
         await db.rollback()
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=e.message) from e
-    except DatabaseError as e:
+    except NimbleUnavailable as e:
+        await db.rollback()
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Nimble did not confirm disconnect") from e
+    except (DatabaseError, SQLAlchemyError) as e:
         await db.rollback()
         logger.error(f"Database error terminating session: {e}", exc_info=True)
         raise HTTPException(
@@ -502,6 +567,7 @@ async def terminate_session(
 async def cleanup_sessions(
     db: AsyncSession = Depends(get_db),
     _: None = Depends(verify_api_key),
+    settings: Settings = Depends(get_settings_dependency),
 ) -> dict[str, int]:
     """Manually trigger cleanup of expired sessions.
 
@@ -519,7 +585,7 @@ async def cleanup_sessions(
         HTTPException: On database error (500)
     """
     try:
-        count = await SessionService.cleanup_expired_sessions(db)
+        count = await SessionService.cleanup_expired_sessions(db, settings)
         logger.info(f"Cleaned up {count} expired sessions")
         return {"cleaned": count}
     except DatabaseError as e:

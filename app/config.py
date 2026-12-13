@@ -2,7 +2,7 @@
 
 from functools import lru_cache
 
-from pydantic import Field, field_validator
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -63,11 +63,34 @@ class Settings(BaseSettings):
         description="Cleanup expired sessions interval in seconds",
     )
 
+    nimble_management_url: str | None = Field(
+        default=None, validation_alias=AliasChoices("NIMBLE_MANAGEMENT_URL", "nimble_management_url")
+    )
+    nimble_management_token: str | None = Field(
+        default=None, validation_alias=AliasChoices("NIMBLE_MANAGEMENT_TOKEN", "nimble_management_token")
+    )
+    nimble_callback_networks: str = Field(
+        default="", validation_alias=AliasChoices("NIMBLE_CALLBACK_NETWORKS", "nimble_callback_networks")
+    )
+    flussonic_callback_networks: str = Field(
+        default="", validation_alias=AliasChoices("FLUSSONIC_CALLBACK_NETWORKS", "flussonic_callback_networks")
+    )
+    playback_attempt_secret: str = Field(
+        default="", validation_alias=AliasChoices("PLAYBACK_ATTEMPT_SECRET", "playback_attempt_secret"), repr=False
+    )
+    nimble_stream_name_with_app: bool = Field(
+        default=False, validation_alias=AliasChoices("NIMBLE_STREAM_NAME_WITH_APP", "nimble_stream_name_with_app")
+    )
+    nimble_startup_grace: int = Field(
+        default=15, ge=1, le=300, validation_alias=AliasChoices("NIMBLE_STARTUP_GRACE", "nimble_startup_grace")
+    )
+
     # Logging
     log_level: str = Field(
         default="INFO",
         pattern="^(DEBUG|INFO|WARNING|ERROR|CRITICAL)$",
         description="Logging level",
+        validation_alias=AliasChoices("LOG_LEVEL", "log_level"),
     )
     enable_access_logs: bool = Field(
         default=True,
@@ -103,6 +126,13 @@ class Settings(BaseSettings):
         default=None,
         description="API key for management endpoints (optional)",
     )
+
+    @property
+    def mixed_playback_enabled(self) -> bool:
+        return bool(
+            self.nimble_management_url and self.nimble_callback_networks
+            and self.flussonic_callback_networks and self.playback_attempt_secret
+        )
 
 
 @lru_cache

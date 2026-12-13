@@ -73,6 +73,7 @@ class SessionResponse(BaseModel):
     stream_name: str
     client_ip: str
     protocol: str
+    provider: str
     started_at: datetime
     last_checked_at: datetime
     expires_at: datetime | None

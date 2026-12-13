@@ -1,317 +1,157 @@
-"""Session service for managing active streaming sessions."""
+"""Shared persistence and lifecycle operations for playback sessions."""
 
+import logging
 from datetime import datetime, timedelta
+from hashlib import sha256
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import BigInteger, delete, func, literal, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import Settings
 from app.exceptions import DatabaseError, SessionNotFoundError
 from app.models.session import ActiveSession
+from app.services.nimble import NimbleUnavailable, active_session_ids, disconnect_session
+
+logger = logging.getLogger(__name__)
 
 
 class SessionService:
-    """Service for session-related database operations.
-
-    Note: Methods do NOT commit transactions unless explicitly stated.
-    The caller (typically route handlers or validation service) is responsible
-    for transaction management.
-    """
+    @staticmethod
+    async def lock_user(db: AsyncSession, user_id: str) -> None:
+        digest = sha256(f"playback:{user_id}".encode()).digest()
+        lock_id = int.from_bytes(digest[:8], signed=True)
+        await db.execute(select(func.pg_advisory_xact_lock(literal(lock_id, BigInteger))))
 
     @staticmethod
     async def get_by_session_id(db: AsyncSession, session_id: str) -> ActiveSession | None:
-        """Get session by session ID.
-
-        Args:
-            db: Database session
-            session_id: Session ID to search for
-
-        Returns:
-            ActiveSession model or None if not found
-
-        Raises:
-            DatabaseError: If database operation fails
-        """
-        try:
-            result = await db.execute(select(ActiveSession).filter(ActiveSession.session_id == session_id))
-            return result.scalar_one_or_none()
-        except SQLAlchemyError as e:
-            raise DatabaseError("get_by_session_id", e) from e
+        result = await db.execute(
+            select(ActiveSession).where(ActiveSession.session_id == session_id)
+            .execution_options(populate_existing=True)
+        )
+        return result.scalar_one_or_none()
 
     @staticmethod
-    async def get_active_sessions_by_user(db: AsyncSession, user_id: str) -> list[ActiveSession]:
-        """Get all active sessions for a user (excluding expired).
-
-        Args:
-            db: Database session
-            user_id: User identifier
-
-        Returns:
-            List of ActiveSession models
-
-        Raises:
-            DatabaseError: If database operation fails
-        """
-        try:
-            now = datetime.now()
-            result = await db.execute(
-                select(ActiveSession).filter(
-                    ActiveSession.user_id == user_id,
-                    (ActiveSession.expires_at.is_(None)) | (ActiveSession.expires_at > now),
-                )
-            )
-            return list(result.scalars().all())
-        except SQLAlchemyError as e:
-            raise DatabaseError("get_active_sessions_by_user", e) from e
-
-    @staticmethod
-    async def get_active_sessions_for_update(
-        db: AsyncSession, user_id: str, exclude_session_id: str | None = None
+    async def get_active_sessions_by_user(
+        db: AsyncSession, user_id: str, *, for_update: bool = False
     ) -> list[ActiveSession]:
-        """Get active sessions with row-level lock (SELECT FOR UPDATE).
-
-        This method is used to prevent race conditions when checking session limits.
-        It locks the rows, preventing concurrent inserts from bypassing the limit check.
-
-        Args:
-            db: Database session
-            user_id: User ID to get sessions for
-            exclude_session_id: Optional session ID to exclude
-
-        Returns:
-            List of ActiveSession models (locked for update)
-
-        Raises:
-            DatabaseError: If database operation fails
-
-        Note:
-            This must be called within a transaction. The locks are released when
-            the transaction commits or rolls back.
-        """
         try:
-            now = datetime.now()
-            query = select(ActiveSession).filter(
+            query = select(ActiveSession).where(
                 ActiveSession.user_id == user_id,
-                (ActiveSession.expires_at.is_(None)) | (ActiveSession.expires_at > now),
-            )
-
-            if exclude_session_id:
-                query = query.filter(ActiveSession.session_id != exclude_session_id)
-
-            # Lock the rows to prevent concurrent inserts
-            query = query.with_for_update()
-
-            result = await db.execute(query)
-            return list(result.scalars().all())
-        except SQLAlchemyError as e:
-            raise DatabaseError("get_active_sessions_for_update", e) from e
+                (ActiveSession.expires_at.is_(None)) | (ActiveSession.expires_at > datetime.now()),
+            ).execution_options(populate_existing=True)
+            if for_update:
+                query = query.with_for_update()
+            result = await db.scalars(query)
+            return list(result)
+        except SQLAlchemyError as exc:
+            raise DatabaseError("get_active_sessions_by_user", exc) from exc
 
     @staticmethod
-    async def create_session(
-        db: AsyncSession,
-        session_id: str,
-        token_id: int,
-        user_id: str,
-        stream_name: str,
-        client_ip: str,
-        protocol: str,
-        auth_duration: int = 180,
-    ) -> ActiveSession:
-        """Create a new active session.
+    async def delete_session(db: AsyncSession, session_id: str, settings: Settings) -> None:
+        session = await SessionService.get_by_session_id(db, session_id)
+        if session is None:
+            raise SessionNotFoundError(session_id)
+        row_id, user_id = session.id, session.user_id
+        provider, native_id, approved_at = session.provider, session.native_session_id, session.last_checked_at
 
-        Args:
-            db: Database session
-            session_id: Unique session identifier
-            token_id: Foreign key to token
-            user_id: User identifier
-            stream_name: Stream name being accessed
-            client_ip: Client IP address
-            protocol: Protocol used (hls, rtmp, etc.)
-            auth_duration: Session duration in seconds
-
-        Returns:
-            Created ActiveSession model
-
-        Raises:
-            DatabaseError: If database operation fails
-
-        Note:
-            This method does NOT commit. Caller must commit the transaction.
-        """
-        try:
-            now = datetime.now()
-            expires_at = now + timedelta(seconds=auth_duration)
-
-            db_session = ActiveSession(
-                session_id=session_id,
-                token_id=token_id,
-                user_id=user_id,
-                stream_name=stream_name,
-                client_ip=client_ip,
-                protocol=protocol,
-                started_at=now,
-                last_checked_at=now,
-                expires_at=expires_at,
-            )
-
-            db.add(db_session)
-            await db.flush()
-            await db.refresh(db_session)
-            return db_session
-        except SQLAlchemyError as e:
-            raise DatabaseError("create_session", e) from e
-
-    @staticmethod
-    async def update_session_last_check(
-        db: AsyncSession, session_id: str, auth_duration: int = 180
-    ) -> ActiveSession:
-        """Update session's last checked timestamp and extend expiration.
-
-        Args:
-            db: Database session
-            session_id: Session ID to update
-            auth_duration: Duration to extend session by
-
-        Returns:
-            Updated ActiveSession model
-
-        Raises:
-            SessionNotFoundError: If session not found
-            DatabaseError: If database operation fails
-
-        Note:
-            This method does NOT commit. Caller must commit the transaction.
-        """
-        try:
-            db_session = await SessionService.get_by_session_id(db, session_id)
-            if not db_session:
-                raise SessionNotFoundError(session_id)
-
-            now = datetime.now()
-            db_session.last_checked_at = now
-            db_session.expires_at = now + timedelta(seconds=auth_duration)
-
-            await db.flush()
-            await db.refresh(db_session)
-            return db_session
-        except SessionNotFoundError:
-            raise
-        except SQLAlchemyError as e:
-            raise DatabaseError("update_session_last_check", e) from e
-
-    @staticmethod
-    async def delete_session(db: AsyncSession, session_id: str) -> None:
-        """Delete a session by session_id string.
-
-        Args:
-            db: Database session
-            session_id: Session ID to delete
-
-        Raises:
-            SessionNotFoundError: If session not found
-            DatabaseError: If database operation fails
-
-        Note:
-            This method does NOT commit. Caller must commit the transaction.
-        """
-        try:
-            db_session = await SessionService.get_by_session_id(db, session_id)
-            if not db_session:
-                raise SessionNotFoundError(session_id)
-
-            await db.delete(db_session)
-            await db.flush()
-        except SessionNotFoundError:
-            raise
-        except SQLAlchemyError as e:
-            raise DatabaseError("delete_session", e) from e
-
-    @staticmethod
-    async def delete_session_by_id(db: AsyncSession, session_db_id: int) -> None:
-        """Delete a session by database ID.
-
-        Args:
-            db: Database session
-            session_db_id: Database ID of the session to delete
-
-        Raises:
-            DatabaseError: If database operation fails
-
-        Note:
-            This method does NOT commit. Caller must commit the transaction.
-        """
-        try:
-            result = await db.execute(
-                select(ActiveSession).filter(ActiveSession.id == session_db_id)
-            )
-            db_session = result.scalar_one_or_none()
-            if db_session:
-                await db.delete(db_session)
-                await db.flush()
-        except SQLAlchemyError as e:
-            raise DatabaseError("delete_session_by_id", e) from e
-
-    @staticmethod
-    async def cleanup_expired_sessions(db: AsyncSession) -> int:
-        """Delete all expired sessions using bulk operation.
-
-        Args:
-            db: Database session
-
-        Returns:
-            Number of sessions deleted
-
-        Raises:
-            DatabaseError: If database operation fails
-
-        Note:
-            This method DOES commit the transaction (used by background task).
-        """
-        try:
-            now = datetime.now()
-
-            # Use bulk delete for better performance
-            delete_query = delete(ActiveSession).filter(
-                ActiveSession.expires_at.isnot(None),
-                ActiveSession.expires_at < now,
-            )
-            result = await db.execute(delete_query)
+        if provider == "nimble" and native_id:
             await db.commit()
+            try:
+                if datetime.now() < approved_at + timedelta(seconds=settings.nimble_startup_grace):
+                    if native_id not in await active_session_ids(settings):
+                        raise NimbleUnavailable
+                await disconnect_session(settings, native_id)
+            except NimbleUnavailable:
+                logger.warning("nimble.disconnect_unconfirmed user=%r native_ref=%s callback=%s",
+                               user_id, native_id, session_id[:12])
+                raise
 
-            return result.rowcount or 0
-        except SQLAlchemyError as e:
+        await SessionService.lock_user(db, user_id)
+        current = await SessionService.get_by_session_id(db, session_id)
+        if current is not None and current.id == row_id and current.native_session_id == native_id:
+            if provider == "nimble" and current.last_checked_at != approved_at:
+                logger.debug("nimble.disconnect_superseded user=%r native_ref=%s callback=%s",
+                             user_id, native_id, session_id[:12])
+                raise NimbleUnavailable
+            await db.delete(current)
+            logger.debug("playback.session_deleted provider=%s user=%r callback=%s", provider, user_id, session_id[:12])
+
+    @staticmethod
+    async def reconcile_nimble(db: AsyncSession, settings: Settings, user_id: str | None = None) -> int:
+        if not settings.nimble_management_url:
+            return 0
+
+        cutoff = datetime.now() - timedelta(seconds=settings.nimble_startup_grace)
+        query = select(
+            ActiveSession.id, ActiveSession.user_id, ActiveSession.session_id,
+            ActiveSession.native_session_id, ActiveSession.last_checked_at,
+        ).where(
+            ActiveSession.provider == "nimble",
+            ActiveSession.native_session_id.is_not(None),
+        ).order_by(ActiveSession.user_id)
+        if user_id is not None:
+            query = query.where(ActiveSession.user_id == user_id)
+        snapshot = (await db.execute(query)).all()
+        await db.commit()
+        candidates = [row for row in snapshot if row.last_checked_at <= cutoff]
+        logger.debug("nimble.reconciliation_started user=%r candidates=%d in_startup_grace=%d grace_seconds=%d",
+                     user_id, len(candidates), len(snapshot) - len(candidates), settings.nimble_startup_grace)
+        if not candidates:
+            return 0
+
+        try:
+            active_ids = await active_session_ids(settings)
+        except NimbleUnavailable:
+            logger.warning("nimble.reconciliation_unconfirmed user=%r candidates=%d", user_id, len(candidates))
+            return 0
+
+        removed = 0
+        for row_id, owner, session_id, native_id, approved_at in candidates:
+            if native_id in active_ids:
+                logger.debug("nimble.reconciliation_kept user=%r native_ref=%s callback=%s reason=active",
+                             owner, native_id, session_id[:12])
+                continue
+            await SessionService.lock_user(db, owner)
+            current = await SessionService.get_by_session_id(db, session_id)
+            unchanged = (
+                current is not None and current.id == row_id and current.native_session_id == native_id
+                and current.last_checked_at == approved_at
+            )
+            if unchanged:
+                await db.delete(current)
+            await db.commit()
+            if unchanged:
+                removed += 1
+                logger.debug("nimble.reconciliation_reclaimed user=%r native_ref=%s callback=%s",
+                             owner, native_id, session_id[:12])
+            else:
+                logger.debug("nimble.reconciliation_kept user=%r native_ref=%s callback=%s reason=changed_since_lookup",
+                             owner, native_id, session_id[:12])
+        return removed
+
+    @staticmethod
+    async def cleanup_expired_sessions(db: AsyncSession, settings: Settings) -> int:
+        try:
+            now = datetime.now()
+            result = await db.execute(delete(ActiveSession).where(
+                ActiveSession.provider == "flussonic", ActiveSession.expires_at <= now
+            ))
+            await db.commit()
+            return (result.rowcount or 0) + await SessionService.reconcile_nimble(db, settings)
+        except SQLAlchemyError as exc:
             await db.rollback()
-            raise DatabaseError("cleanup_expired_sessions", e) from e
+            raise DatabaseError("cleanup_expired_sessions", exc) from exc
 
     @staticmethod
     async def list_sessions(
-        db: AsyncSession,
-        user_id: str | None = None,
-        skip: int = 0,
-        limit: int = 100,
+        db: AsyncSession, user_id: str | None = None, skip: int = 0, limit: int = 100
     ) -> list[ActiveSession]:
-        """List active sessions with optional user filtering.
-
-        Args:
-            db: Database session
-            user_id: Optional user ID filter
-            skip: Number of records to skip
-            limit: Maximum number of records to return
-
-        Returns:
-            List of ActiveSession models
-
-        Raises:
-            DatabaseError: If database operation fails
-        """
         try:
             query = select(ActiveSession)
-
             if user_id:
-                query = query.filter(ActiveSession.user_id == user_id)
-
+                query = query.where(ActiveSession.user_id == user_id)
             query = query.order_by(ActiveSession.started_at.desc()).offset(skip).limit(limit)
-            result = await db.execute(query)
-            return list(result.scalars().all())
-        except SQLAlchemyError as e:
-            raise DatabaseError("list_sessions", e) from e
+            return list(await db.scalars(query))
+        except SQLAlchemyError as exc:
+            raise DatabaseError("list_sessions", exc) from exc

@@ -1,16 +1,18 @@
-# Flussonic Auth Backend
+# RuTV Auth Backend
 
-A production-ready FastAPI authentication backend for Flussonic Media Server with token-based authorization, concurrent session management, and comprehensive access control.
+A FastAPI playback authorization backend for Flussonic Media Server and Nimble Streamer with token access controls and shared per-user session limits.
+
+See the [changelog](CHANGELOG.md) for changes and deployment notes. Flussonic-only playback works with existing URLs. Mixed playback requires the [Nimble setup](#nimble-live-hls-authorization).
 
 ## Features
 
-- **Token-Based Authentication** - Secure token validation for Flussonic Media Server streams
+- **Token-Based Authorization** - Token validation for Flussonic and opt-in Nimble live HLS
 - **Concurrent Session Limiting** - Control maximum simultaneous streams per user with race condition prevention
 - **Idempotent Rechecks** - Concurrent identical auth checks are handled as rechecks instead of failing
 - **Access Control Lists** - IP whitelist and stream whitelist per token
 - **Time-Based Validity** - Token validity periods with automatic expiration handling
 - **Access Logging** - Comprehensive audit trail of all authorization attempts
-- **Multi-Database Support** - SQLite (default), PostgreSQL, and MySQL with async drivers
+- **PostgreSQL** - Async database access and transactional session admission
 - **Background Tasks** - Automatic cleanup of expired sessions and old logs
 - **RESTful Management API** - Full CRUD operations for tokens and sessions
 - **Docker Ready** - Production-ready containerization with health checks
@@ -25,7 +27,7 @@ A production-ready FastAPI authentication backend for Flussonic Media Server wit
 | Validation | Pydantic v2 |
 | Server | Uvicorn (ASGI) |
 | Package Manager | uv |
-| Database | SQLite / PostgreSQL / MySQL |
+| Database | PostgreSQL |
 
 ## Quick Start
 
@@ -35,11 +37,13 @@ A production-ready FastAPI authentication backend for Flussonic Media Server wit
 # Copy environment template
 cp .env.example .env
 
-# Start the service
-docker-compose up -d
+# Start PostgreSQL and apply migrations before starting the backend
+docker compose up -d --wait db
+docker compose run --rm auth-backend alembic upgrade head
+docker compose up -d auth-backend
 
 # View logs
-docker-compose logs -f app
+docker compose logs -f auth-backend
 ```
 
 The service will be available at http://localhost:8090
@@ -61,10 +65,11 @@ uv pip install -e .
 source .venv/bin/activate
 ```
 
-3. **Setup environment:**
+3. **Start PostgreSQL and apply the schema.** This example uses the PostgreSQL service from Docker Compose and a POSIX shell.
 ```bash
-cp .env.example .env
-mkdir -p data
+docker compose up -d --wait db
+export database_url=postgresql://auth_user:auth_password@localhost:5433/auth_backend
+alembic upgrade head
 ```
 
 4. **Run the application:**
@@ -85,22 +90,17 @@ All configuration is done via environment variables. Copy `.env.example` to `.en
 
 | Variable | Default | Range | Description |
 |----------|---------|-------|-------------|
-| `DATABASE_URL` | `sqlite:///./data/tokens.db` | - | Connection string (auto-converts to async driver) |
-| `DB_POOL_SIZE` | `5` | 1-50 | Connection pool size (PostgreSQL/MySQL only) |
+| `database_url` | `postgresql://auth_user:auth_password@db:5432/auth_backend` | - | PostgreSQL connection string (automatically selects the async driver) |
+| `DB_POOL_SIZE` | `5` | 1-50 | Connection pool size |
 | `DB_MAX_OVERFLOW` | `10` | 0-100 | Max overflow connections |
 | `DB_POOL_TIMEOUT` | `30` | 5-300 | Pool connection timeout (seconds) |
-
-**Supported Database URLs:**
-- SQLite: `sqlite:///./data/tokens.db`
-- PostgreSQL: `postgresql://user:password@localhost/dbname`
-- MySQL: `mysql://user:password@localhost/dbname`
 
 ### Auth & Session Settings
 
 | Variable | Default | Range | Description |
 |----------|---------|-------|-------------|
-| `AUTH_DURATION` | `180` | 30-3600 | Session duration in seconds |
-| `SESSION_CLEANUP_INTERVAL` | `60` | 10-600 | Expired session cleanup interval (seconds) |
+| `AUTH_DURATION` | `180` | 30-3600 | Flussonic session duration in seconds |
+| `SESSION_CLEANUP_INTERVAL` | `60` | 10-600 | Interval in seconds for Flussonic expiry and Nimble reconciliation |
 
 ### Logging Settings
 
@@ -121,7 +121,7 @@ All configuration is done via environment variables. Copy `.env.example` to `.en
 
 ## API Endpoints
 
-### Authorization Endpoint (Public)
+### Playback Authorization Callbacks
 
 **`GET/POST /auth`** - Main authorization endpoint called by Flussonic
 
@@ -131,6 +131,9 @@ All configuration is done via environment variables. Copy `.env.example` to `.en
 | `ip` | string | Yes | Client IP address |
 | `token` | string | Yes | Authorization token |
 | `proto` | string | No | Protocol (hls, rtmp, rtsp, etc.) |
+| `session_id` | string | No | Flussonic session ID |
+| `request_type` | string | No | `new_session` or `update_session` |
+| `qs` | string | No | Original playback query. Must carry `playback_attempt` for a new session in mixed mode. |
 
 **Success Response (HTTP 200):**
 ```
@@ -144,11 +147,13 @@ Headers:
 ```json
 {
   "error": "access_denied",
-  "reason": "missing_token|token_not_found|token_suspended|token_expired|token_invalid_status|token_not_yet_valid|max_sessions_reached|ip_not_allowed|stream_not_allowed",
+  "reason": "max_sessions_reached",
   "message": "Human-readable error message",
   "user_id": "user_id_if_found"
 }
 ```
+
+**`POST /auth/nimble`** accepts a JSON callback with `url`, `ip`, `session_id`, and `session_type`. It returns HTTP 200 with a JSON `return_code` of 200 for allow or 403 for deny. See the [mixed playback configuration](#nimble-live-hls-authorization).
 
 ### Health & Info Endpoints (Public)
 
@@ -156,11 +161,14 @@ Headers:
 |----------|--------|-------------|
 | `/` | GET | Service info and endpoint list |
 | `/health` | GET | Health check (returns `{"status": "healthy"}`) |
-| `/stats` | GET | Active sessions and active tokens counters |
+| `/stats` | GET | Counted playback slots and active tokens |
 
 ### Token Management API (Protected*)
 
 *Requires `X-API-Key` header if `API_KEY` is configured.
+
+RuTV Middleware calls this API to sync playback tokens. For tokens it manages,
+`user_id` is the RuTV Middleware user ID as a string.
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
@@ -168,16 +176,16 @@ Headers:
 | `/api/tokens` | GET | List tokens (supports `status`, `skip`, `limit` params) |
 | `/api/tokens/{id}` | GET | Get token by ID |
 | `/api/tokens/{id}` | PATCH | Update token |
-| `/api/tokens/{id}` | DELETE | Delete token (cascades to sessions) |
+| `/api/tokens/{id}` | DELETE | Delete token and its Flussonic session records. Nimble sessions stay counted until playback ends. |
 
 ### Session Management API (Protected*)
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/api/sessions` | GET | List active sessions (supports `user_id`, `skip`, `limit`) |
-| `/api/sessions/user/{user_id}` | GET | Get sessions for specific user |
+| `/api/sessions` | GET | List session records by provider (supports `user_id`, `skip`, `limit`) |
+| `/api/sessions/user/{user_id}` | GET | Get active session records for a user |
 | `/api/sessions/{id}` | DELETE | Terminate specific session |
-| `/api/sessions/cleanup` | POST | Manually trigger expired session cleanup |
+| `/api/sessions/cleanup` | POST | Expire Flussonic records and reconcile Nimble playback |
 
 ### Access Logs API (Protected*)
 
@@ -201,6 +209,18 @@ stream mystream {
   auth myauth;
 }
 ```
+
+## Nimble live HLS authorization
+
+Set `NIMBLE_MANAGEMENT_URL` to the private native API base URL for one Nimble server. Set `NIMBLE_CALLBACK_NETWORKS` and `FLUSSONIC_CALLBACK_NETWORKS` to the comma-separated callback source CIDRs for each server. Set `NIMBLE_MANAGEMENT_TOKEN` if the native API uses a token. If a proxy forwards callbacks, configure Uvicorn to trust forwarded addresses only from that proxy. Mixed playback also requires `PLAYBACK_ATTEMPT_SECRET`, shared with the RuTV component that signs playback attempts. Mixed playback is disabled by default.
+
+In WMSPanel under **Control → API setup → Servers push API**, configure the server's **Auth handler URL** as `https://your-auth-backend/auth/nimble`, select the protected application, and disable **Allow by default**. The supported live HLS URL shape is `/app/channel/playlist.m3u8?token=...`. The stream key defaults to `channel`. Set `NIMBLE_STREAM_NAME_WITH_APP=true` if RuTV keys that app's channels as `app/channel`.
+
+Run `alembic upgrade head` before starting the updated application. Before enabling mixed playback, the RuTV playback flow must append a signed `playback_attempt=<sequence>.<signature>` when a channel is selected. Use an increasing positive 64-bit integer per playback token, retain it for retries, and allocate a new value for each selection. The signature is the lowercase hex HMAC-SHA256 of the compact UTF-8 JSON array `[sequence, token, canonicalStreamName]` using `PLAYBACK_ATTEMPT_SECRET`. Flussonic must forward the parameter in `qs`. Mixed mode requires the marker on fresh playback. An unsigned Flussonic recheck can refresh a matching active legacy record until an ordered attempt takes over.
+
+On staging, verify marker forwarding, viewer IP and token consistency across both servers, Nimble callback IDs against `/manage/sessions`, and rapid switches back to the original channel. Tune `NIMBLE_STARTUP_GRACE` from the delay observed before a new authorization appears in the native API.
+
+Set `LOG_LEVEL=DEBUG` to trace callback rejections, stale ordering, pending handoffs, committed authorization decisions, Nimble management responses, and reconciliation outcomes. Correlate events with the shortened callback key and playback sequence. Nimble also logs its numeric native session ID. These events omit tokens, signatures, and playback URLs.
 
 ## Usage Examples
 
@@ -272,7 +292,7 @@ curl -H "X-API-Key: your-api-key" \
 ### Query Access Logs (DB)
 
 ```bash
-sqlite3 data/tokens.db \
+psql "$database_url" -c \
   "SELECT timestamp, user_id, stream_name, client_ip, result, reason \
    FROM access_logs ORDER BY timestamp DESC LIMIT 20;"
 ```
@@ -299,7 +319,7 @@ auth-backend/
 │   │
 │   ├── services/             # Business logic layer
 │   │   ├── __init__.py
-│   │   ├── database.py       # Database engine, sessions, initialization
+│   │   ├── nimble.py         # Nimble callback and management API
 │   │   ├── token_service.py  # Token CRUD operations
 │   │   ├── session_service.py # Session management and cleanup
 │   │   ├── validation.py     # Core authorization logic
@@ -314,7 +334,8 @@ auth-backend/
 │       ├── __init__.py
 │       └── session_id.py     # Session ID generation (SHA256)
 │
-├── data/                     # SQLite database directory (gitignored)
+├── alembic/                  # PostgreSQL schema migrations
+├── tests/                    # PostgreSQL integration tests
 ├── .env                      # Environment variables (gitignored)
 ├── .env.example              # Environment template with documentation
 ├── .gitignore                # Git ignore patterns
@@ -342,7 +363,7 @@ auth-backend/
 │      (SQLAlchemy ORM, database schema)       │
 ├─────────────────────────────────────────────┤
 │              Database (Async)                │
-│        (SQLite / PostgreSQL / MySQL)         │
+│                 (PostgreSQL)                 │
 └─────────────────────────────────────────────┘
 ```
 
@@ -357,11 +378,9 @@ auth-backend/
 - Stream whitelist (JSON array)
 - Custom metadata (JSON object)
 
-**ActiveSession** - Tracks concurrent streams
-- Session ID (SHA256 hash of stream+ip+token)
-- Token association with cascade delete
-- Stream and client information
-- Timestamps (started, last_checked, expires)
+**ActiveSession** records the provider, stream, viewer, and session timestamps. Nimble records can remain after token deletion so playback keeps counting until it ends. Flussonic records expire by time.
+
+**PlaybackOrder** records the latest approved sequence for a token and viewer IP so delayed callbacks cannot undo a channel switch.
 
 **AccessLog** - Audit trail
 - All authorization attempts (allowed/denied)
@@ -371,30 +390,20 @@ auth-backend/
 
 ### Authorization Flow
 
-1. Flussonic calls `/auth` with stream name, client IP, and token
+1. Flussonic calls `/auth` with query parameters. Nimble calls `/auth/nimble` with JSON containing the playback URL, viewer IP, and session details.
 2. Backend validates token (existence, status, validity period)
 3. Checks access control (IP whitelist, stream whitelist)
-4. Enforces session limits with race condition prevention (SELECT FOR UPDATE)
-5. Returns HTTP 200 with headers (success) or HTTP 403 with JSON (denied)
-
-### Session ID Algorithm
-
-Sessions are identified using SHA256 hash:
-```
-session_id = SHA256(stream_name + client_ip + token)
-```
-
-This enables:
-- Detection of re-checks vs. new sessions
-- Consistent session tracking across Flussonic's periodic auth checks
-- No need for additional database lookups
+4. Applies the lowest valid token limit for the user under a per-user PostgreSQL transaction lock.
+5. Returns Flussonic's status and headers or Nimble's JSON `return_code`.
 
 ### Session Counting Rules
 
-- Same `stream_name` + same `ip` + same `token` => same `session_id` (treated as one active session)
+- Same `stream_name` + same `ip` + same `token` counts as one playback slot, even if two streaming-server sessions exist.
 - Same `ip` + same `token` + different `stream_name` => old session is replaced (channel switch behavior)
 - Concurrent identical auth requests are handled idempotently (resolved as `session_recheck`)
 - Important: without an upstream device identifier, multiple devices behind the same public IP can be merged by channel-switch replacement.
+- Flussonic renews its sessions on recheck. Nimble remains counted until its native API confirms the session ended or a channel switch replaces it. A channel switch assumes the player stops the previous stream.
+- Deleting a token denies new auth attempts. Existing Nimble playback remains counted until reconciliation confirms it ended. A manual Nimble session deletion asks Nimble to disconnect the playback before freeing the slot.
 
 ## API Security
 
@@ -415,7 +424,7 @@ API_KEY=your-generated-key
 curl -H "X-API-Key: your-generated-key" http://localhost:8090/api/tokens
 ```
 
-**Note:** The `/auth` endpoint is always public (required by Flussonic).
+**Note:** Set `FLUSSONIC_CALLBACK_NETWORKS` to restrict `/auth` to Flussonic. Mixed playback requires callback allowlists for both servers.
 
 ## Docker
 
@@ -428,12 +437,9 @@ docker build -t flussonic-auth-backend:latest .
 ### Running
 
 ```bash
-docker run -p 8090:8090 \
-  -v "$(pwd)/data:/app/data" \
-  -e DATABASE_URL=sqlite:///./data/tokens.db \
-  -e AUTH_DURATION=180 \
-  -e API_KEY=your-secret-key \
-  flussonic-auth-backend:latest
+docker compose up -d --wait db
+docker compose run --rm auth-backend alembic upgrade head
+docker compose up -d auth-backend
 ```
 
 ### Docker Compose Features
@@ -442,15 +448,15 @@ docker run -p 8090:8090 \
 - Volume persistence for database
 - Health check with 30s interval
 - Environment variable configuration
-- Development hot-reload support (volume mount)
 
 ## Troubleshooting
 
 ### Database Issues
 
-Ensure the data directory exists:
+Check PostgreSQL connectivity and the applied migration.
 ```bash
-mkdir -p data
+docker compose ps db
+docker compose run --rm auth-backend alembic current
 ```
 
 ### Port Already in Use
@@ -465,14 +471,14 @@ API_PORT=8091
 1. Check firewall rules
 2. Verify URL in Flussonic config matches deployment
 3. Test health endpoint: `curl http://localhost:8090/health`
-4. Check logs: `docker-compose logs -f app`
+4. Check logs with `docker compose logs -f auth-backend`.
 
 ### Session Limit Issues
 
 If users report "max sessions reached" unexpectedly:
 1. Check current sessions: `GET /api/sessions?user_id=USER_ID`
-2. Sessions auto-expire after `AUTH_DURATION` seconds
-3. Manually cleanup: `POST /api/sessions/cleanup`
+2. Flussonic sessions expire after `AUTH_DURATION` seconds without a recheck. Nimble sessions remain counted if the management API cannot confirm they ended.
+3. Trigger a cleanup with `POST /api/sessions/cleanup` and look for the reconciliation events in the backend logs.
 
 ## API Documentation
 
@@ -491,10 +497,7 @@ Interactive documentation is available at:
 
 ### Testing
 
-The codebase is structured for pytest integration:
-- Service layer with clear dependency injection
-- Database operations isolated in services
-- Validation logic is pure and deterministic
+Create a disposable PostgreSQL database and run `alembic upgrade head` against it. Set `AUTH_NIMBLE_TEST_DATABASE` to that PostgreSQL URL, then run `uv run --with httpx python -m unittest discover -s tests`.
 
 ## License
 

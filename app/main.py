@@ -44,7 +44,7 @@ async def cleanup_expired_sessions_task() -> None:
             async with AsyncSessionLocal() as db:
                 try:
                     # Cleanup expired sessions
-                    session_count = await SessionService.cleanup_expired_sessions(db)
+                    session_count = await SessionService.cleanup_expired_sessions(db, settings)
                     logger.info(f"Session cleanup task completed: deleted {session_count} expired session(s)")
 
                 except SQLAlchemyError as e:
@@ -190,16 +190,19 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
     Returns:
         JSON response with validation errors
     """
-    logger.warning(
-        f"Validation error: {exc}",
-        extra={"path": request.url.path, "errors": exc.errors()},
-    )
+    errors = exc.errors()
+    if request.url.path in {"/auth", "/auth/nimble"}:
+        errors = [{"loc": error["loc"], "type": error["type"], "msg": error["msg"]} for error in errors]
+        logger.warning("playback.callback_rejected path=%s reason=invalid_fields fields=%s",
+                       request.url.path, [error["loc"] for error in errors])
+    else:
+        logger.warning(f"Validation error: {exc}", extra={"path": request.url.path, "errors": errors})
     return JSONResponse(
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         content=ErrorResponse(
             error="ValidationError",
             message="Request validation failed",
-            details={"errors": exc.errors()},
+            details={"errors": errors},
         ).model_dump(),
     )
 
@@ -264,9 +267,10 @@ async def stats(db: AsyncSession = Depends(get_db)) -> StatsResponse:
     """Return current counts of active sessions and active tokens."""
     now = datetime.now()
 
-    sessions_query = select(func.count()).select_from(ActiveSession).filter(
+    active_viewers = select(ActiveSession.user_id, ActiveSession.token_id, ActiveSession.client_ip).where(
         (ActiveSession.expires_at.is_(None)) | (ActiveSession.expires_at > now)
-    )
+    ).distinct().subquery()
+    sessions_query = select(func.count()).select_from(active_viewers)
     tokens_query = select(func.count()).select_from(Token).filter(Token.status == TokenStatus.ACTIVE.value)
 
     active_sessions = (await db.execute(sessions_query)).scalar() or 0
